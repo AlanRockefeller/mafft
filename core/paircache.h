@@ -20,6 +20,9 @@
  * under a mutex, and everything is released at the end of pairalign().
  *
  * Not compiled on macOS, where it has not been run yet; nothing in it is specific to a platform.
+ *
+ * L11_PAIR_BASE() is L__align11( n_dis_consweight_multi, 0.0, ... ), or its GPU version
+ * (gpupairs.h).
  */
 #if !defined(__APPLE__)
 typedef struct
@@ -172,7 +175,7 @@ static double L__align11_pair( int i, int j, char **mseq1, char **mseq2, int all
 	{
 		if( MAFFT_SELFCHECK )
 		{
-			score = L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, off1pt, off2pt );
+			score = L11_PAIR_BASE( i, j, mseq1, mseq2, alloclen, off1pt, off2pt );
 			if( memcmp( &score, &r->score, sizeof( double ) ) || *off1pt != r->off1 || *off2pt != r->off2
 			 || strcmp( mseq1[0], r->text ) || strcmp( mseq2[0], r->text+r->len1+1 ) )
 				SELFCHECK_FAIL( "the stored alignment of pair %d,%d differs from a new one", i, j );
@@ -187,7 +190,7 @@ static double L__align11_pair( int i, int j, char **mseq1, char **mseq2, int all
 		*off2pt = r->off2;
 		return( r->score );
 	}
-	score = L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, off1pt, off2pt );
+	score = L11_PAIR_BASE( i, j, mseq1, mseq2, alloclen, off1pt, off2pt );
 	paircache_put( slot, score, *off1pt, *off2pt, mseq1[0], mseq2[0] );
 	return( score );
 }
@@ -200,6 +203,6 @@ static void paircache_free( void )
 }
 static double L__align11_pair( int i, int j, char **mseq1, char **mseq2, int alloclen, int *off1pt, int *off2pt )
 {
-	return( L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, off1pt, off2pt ) );
+	return( L11_PAIR_BASE( i, j, mseq1, mseq2, alloclen, off1pt, off2pt ) );
 }
 #endif

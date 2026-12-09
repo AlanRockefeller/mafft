@@ -49,9 +49,25 @@ endif
 
 ifeq ($(shell uname),Darwin)
 LIBS += -framework Accelerate
+GPUOBJ = l11gpu.o
+GPULIBS = -framework Metal -framework Foundation
 endif
 
 MYCFLAGS = $(MNO_CYGWIN) $(ENABLE_MULTITHREAD) $(ENABLE_ATOMIC) $(STDF) $(CFLAGS)
+
+# make CUDA=1: the all-pairs local alignments of L-INS-i (pairlocalalign.c) on an NVIDIA GPU
+# (l11gpu.cu).  Needs nvcc; CUDA_HOME, NVCC and CUDA_ARCH can be overridden.  Without CUDA=1
+# nothing below changes the build.  At run time MAFFT_NOGPU=1, or no usable GPU, uses the CPU.
+ifeq ($(CUDA),1)
+CUDA_HOME ?= /usr/local/cuda
+NVCC ?= $(CUDA_HOME)/bin/nvcc
+CUDA_ARCH ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 \
+             -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 \
+             -gencode arch=compute_90,"code=[sm_90,compute_90]"
+GPUOBJ = l11gpu_cuda.o
+GPULIBS = -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread -lstdc++
+MYCFLAGS += -DMAFFT_CUDA
+endif
 
 INSTALL = install
 
@@ -86,7 +102,7 @@ OBJPAIRASH = mtxutl.o io.o mltaln9.o tddis.o constants.o partSalignmm.o Lalignmm
 			 pairash.o defs.o fft.o fftFunctions.o
 OBJPAIRLOCALALIGN = mtxutl.o io.o mltaln9.o tddis.o constants.o partSalignmm.o Lalignmm.o rna.o Salignmm.o Dalignmm.o \
 		            Falign.o MSalignmm.o Galign11.o Lalign11.o genalign11.o MSalign11.o suboptalign11.o SAalignmm.o \
-					pairlocalalignmain.o pairlocalalign.o defs.o fft.o fftFunctions.o
+					pairlocalalignmain.o pairlocalalign.o defs.o fft.o fftFunctions.o $(GPUOBJ)
 OBJDUMMY = mtxutl.o io.o mltaln9.o tddis.o constants.o partSalignmm.o Lalignmm.o rna.o Salignmm.o Dalignmm.o \
 		    Falign.o Falign_localhom.o Galign11.o Lalign11.o genalign11.o SAalignmm.o MSalignmm.o \
 			disttbfast_dummy.o dummy.o defs.o fft.o fftFunctions.o
@@ -108,11 +124,11 @@ OBJMAKEDIRECTIONLIST = mtxutl.o io.o mltaln9.o tddis.o constants.o partSalignmm.
 OBJTBFAST = mtxutl.o io.o mltaln9.o tddis.o constants.o MSalignmm.o partSalignmm.o Lalignmm.o rna.o Salignmm.o Dalignmm.o \
 		    Falign.o Falign_localhom.o Galign11.o Lalign11.o genalign11.o SAalignmm.o \
 			tbfast.o defs.o fft.o fftFunctions.o addfunctions.o \
-			pairlocalalign.o MSalign11.o 
+			pairlocalalign.o MSalign11.o  $(GPUOBJ)
 OBJNODPAIR = mtxutl.o io.o mltaln9.o tddis.o constants.o MSalignmm.o partSalignmm.o Lalignmm.o rna.o Salignmm.o Dalignmm.o \
 		    Falign.o Falign_localhom.o Galign11.o Lalign11.o genalign11.o SAalignmm.o \
 			nodepair.o defs.o fft.o fftFunctions.o addfunctions.o \
-			pairlocalalign.o MSalign11.o
+			pairlocalalign.o MSalign11.o $(GPUOBJ)
 OBJADDSINGLE = mtxutl.o io.o mltaln9.o tddis.o constants.o MSalignmm.o partSalignmm.o Lalignmm.o rna.o Salignmm.o Dalignmm.o \
 		    Falign.o Falign_localhom.o Galign11.o Lalign11.o genalign11.o SAalignmm.o \
 			addsingle.o defs.o fft.o fftFunctions.o addfunctions.o
@@ -193,10 +209,10 @@ hex2maffttext : hex2maffttext.c
 	$(CC) -o $@ hex2maffttext.c $(MYCFLAGS) $(LDFLAGS) $(LIBS)
 
 tbfast : $(OBJTBFAST)
-	$(CC) -o $@ $(OBJTBFAST) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
+	$(CC) -o $@ $(OBJTBFAST) $(MYCFLAGS) $(LDFLAGS) $(LIBS) $(GPULIBS)
 
 nodepair : $(OBJNODPAIR)
-	$(CC) -o $@ $(OBJNODPAIR) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
+	$(CC) -o $@ $(OBJNODPAIR) $(MYCFLAGS) $(LDFLAGS) $(LIBS) $(GPULIBS)
 
 addsingle : $(OBJADDSINGLE)
 	$(CC) -o $@ $(OBJADDSINGLE) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
@@ -259,7 +275,7 @@ contrafoldwrap : $(OBJCONTRAFOLDWRAP)
 	$(CC) -o $@ $(OBJCONTRAFOLDWRAP) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
 
 pairlocalalign : $(OBJPAIRLOCALALIGN)
-	$(CC) -o $@ $(OBJPAIRLOCALALIGN) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
+	$(CC) -o $@ $(OBJPAIRLOCALALIGN) $(MYCFLAGS) $(LDFLAGS) $(LIBS) $(GPULIBS)
 
 pairash : $(OBJPAIRASH)
 	$(CC) -o $@ $(OBJPAIRASH) $(MYCFLAGS) $(LDFLAGS) $(LIBS)
@@ -469,7 +485,19 @@ mccaskillwrap.o : mccaskillwrap.c $(HEADER)
 contrafoldwrap.o : contrafoldwrap.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c contrafoldwrap.c
 
-pairlocalalign.o : pairlocalalign.c $(HEADER) $(FFTHEADER) paircache.h
+l11gpu.o : l11gpu.m l11gpu.h l11gpu_src.h l11gpu_lib.h
+	$(CC) -O2 -fobjc-arc -c l11gpu.m
+
+l11gpu_cuda.o : l11gpu.cu l11gpu.h
+	$(NVCC) -O3 $(CUDA_ARCH) -Xptxas -warn-spills -c l11gpu.cu -o $@
+
+l11gpu_src.h : l11gpu.metal
+	{ echo "static const unsigned char l11gpu_source[] = {"; xxd -i < l11gpu.metal; echo "};"; } > $@
+
+l11gpu_lib.h : l11gpu.metal mkmetallib.sh
+	sh ./mkmetallib.sh l11gpu.metal $@
+
+pairlocalalign.o : pairlocalalign.c $(HEADER) $(FFTHEADER) paircache.h gpupairs.h l11gpu.h
 	$(CC) $(MYCFLAGS) -c pairlocalalign.c
 
 pairlocalalignmain.o : pairlocalalignmain.c $(HEADER) $(FFTHEADER)
@@ -527,6 +555,7 @@ score.o : score.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c score.c
 
 clean :
+	rm -f l11gpu_src.h l11gpu_lib.h
 	rm -f *.o *.a *.exe *~ $(PERLPROGS) $(PROGS) $(SCRIPTS) $(SOS) $(DYLIBS) $(DLLS) *.gcda *.gcno $(DASH_CLIENT)
 #	rm -f ../binaries/* ../scripts/*
 

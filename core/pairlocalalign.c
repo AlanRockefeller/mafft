@@ -1943,6 +1943,7 @@ static double score2dist( double pscore, double selfscore1, double selfscore2)
 	return( val );
 }
 
+#include "gpupairs.h"
 #include "paircache.h"
 
 #if enablemultithread
@@ -2598,6 +2599,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 //		fprintf( stderr, "selfscore[%d] = %f\n", i, selfscore[i] );
 	}
 
+	gpupairs_prepare( njob, seq, targetmap, alloclen );
 	paircache_prepare( njob, seq );
 #if enablemultithread
 	if( nthread > 0 ) // alg=='r' || alg=='R' -> nthread:=0 (sukoshi ue)
@@ -2976,6 +2978,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 		}
 		if( dynamicmtx ) FreeDoubleMtx( dynamicmtx );
 	}
+	gpupairs_free();
 	paircache_free();
 
 
