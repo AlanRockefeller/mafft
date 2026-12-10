@@ -1943,6 +1943,8 @@ static double score2dist( double pscore, double selfscore1, double selfscore2)
 	return( val );
 }
 
+#include "paircache.h"
+
 #if enablemultithread
 static void *athread( void *arg ) // alg='R', alg='r' -> tsukawarenai.
 {
@@ -2127,7 +2129,7 @@ static void *athread( void *arg ) // alg='R', alg='r' -> tsukawarenai.
 					{
 						if( usenaivescoreinsteadofalignmentscore )
 						{
-							L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, &off1, &off2 );
+							L__align11_pair( i, j, mseq1, mseq2, alloclen, &off1, &off2 );
 							pscore = (double)naivepairscore11( mseq1[0], mseq2[0], 0.0 ); // uwagaki
 						}
 						else
@@ -2135,7 +2137,7 @@ static void *athread( void *arg ) // alg='R', alg='r' -> tsukawarenai.
 //							if( store_localhom )
 							if( store_localhom && ( targetmap[i] != -1 || targetmap[j] != -1 ) )
 							{
-								pscore = L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, &off1, &off2 );
+								pscore = L__align11_pair( i, j, mseq1, mseq2, alloclen, &off1, &off2 );
 								if( thereisx ) pscore = L__align11_noalign( n_dis_consweight_multi, distseq1, distseq2 ); // uwagaki
 #if 1
 								if( specificityconsideration > 0.0 )
@@ -2596,6 +2598,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 //		fprintf( stderr, "selfscore[%d] = %f\n", i, selfscore[i] );
 	}
 
+	paircache_prepare( njob, seq );
 #if enablemultithread
 	if( nthread > 0 ) // alg=='r' || alg=='R' -> nthread:=0 (sukoshi ue)
 	{
@@ -2814,7 +2817,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 							{
 								if( usenaivescoreinsteadofalignmentscore )
 								{
-									L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, &off1, &off2 );
+									L__align11_pair( i, j, mseq1, mseq2, alloclen, &off1, &off2 );
 									pscore = (double)naivepairscore11( mseq1[0], mseq2[0], 0.0 ); // uwagaki
 								}
 								else
@@ -2822,7 +2825,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 //									if( store_localhom )
 									if( store_localhom && ( targetmap[i] != -1 || targetmap[j] != -1 ) )
 									{
-										pscore = L__align11( n_dis_consweight_multi, 0.0, mseq1, mseq2, alloclen, &off1, &off2 ); // all pair
+										pscore = L__align11_pair( i, j, mseq1, mseq2, alloclen, &off1, &off2 ); // all pair
 										if( thereisx ) pscore = L__align11_noalign( n_dis_consweight_multi, distseq1, distseq2 ); // all pair
 #if 1
 										if( specificityconsideration > 0.0 )
@@ -2973,6 +2976,7 @@ static void pairalign( char **name, int *nlen, char **seq, char **aseq, char **d
 		}
 		if( dynamicmtx ) FreeDoubleMtx( dynamicmtx );
 	}
+	paircache_free();
 
 
 	if( store_dist && ngui == 0 )

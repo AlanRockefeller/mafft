@@ -469,7 +469,7 @@ mccaskillwrap.o : mccaskillwrap.c $(HEADER)
 contrafoldwrap.o : contrafoldwrap.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c contrafoldwrap.c
 
-pairlocalalign.o : pairlocalalign.c $(HEADER) $(FFTHEADER)
+pairlocalalign.o : pairlocalalign.c $(HEADER) $(FFTHEADER) paircache.h
 	$(CC) $(MYCFLAGS) -c pairlocalalign.c
 
 pairlocalalignmain.o : pairlocalalignmain.c $(HEADER) $(FFTHEADER)
