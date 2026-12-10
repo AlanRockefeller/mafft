@@ -1,5 +1,6 @@
 #include "mltaln.h"
 #include "dp.h"
+#include "rawrowcache.h"
 
 #define MACHIGAI 0
 #define OUTGAP0TRY 0
@@ -15,6 +16,26 @@
 
 static TLS double **impmtx = NULL;
 static TLS int impalloclen = 0;
+
+/*
+ * fillimp_track() fills impmtx as fillimp() does and also reports, for each row i, a column range
+ * [improwlo[i], improwhi[i]] that contains every cell of the row it left different from +0.0 (the
+ * range is empty, lo > hi, for a row without such a cell).  While impclean != 0, impmtx is +0.0
+ * everywhere outside these ranges.  Then the next fill clears only the ranges instead of the
+ * whole matrix, and imp_match_out_vead() adds only the range of its row.
+ */
+static TLS int *improwlo = NULL, *improwhi = NULL;
+static TLS int impclean = 0;
+static TLS int impmaxrow = 0; /* only rows 0 .. impmaxrow-1 can have a non-empty range */
+
+/*
+ * The importance matrix is one block from AllocateFloatMtxBlock(): fillimp_track() touches a
+ * different row at every step.  Only the layout differs from AllocateFloatMtx(); the block
+ * starts as zeros here too.  (With tailgp, A__align() fills one DP row past the last residue and
+ * adds row lgth1 of this matrix to it, a row that no fill writes; the values of that DP row are
+ * never used, but they must not be read uninitialized.)
+ */
+
 double imp_match_out_sc( int i1, int j1 )
 {
 //	fprintf( stderr, "imp+match = %f\n", impmtx[i1][j1] * fastathreshold );
@@ -53,8 +74,97 @@ static void imp_match_out_vead_tate_gapmap( double *imp, int j1, int lgth1, int 
 }
 #endif
 
+#if MAFFT_CONTRACT_FMA
+/*
+ * imp[j] += 0.0 for start <= j < end; see imp_match_out_vead_tracked().
+ */
+static void imp_add_zero_range( double *imp, int start, int end )
+{
+	int j = start;
+#if defined(MAFFT_AVX512)
+	{
+		const __m512d z = _mm512_setzero_pd();
+		for( ; j+8<=end; j+=8 )
+			_mm512_storeu_pd( imp + j, _mm512_add_pd( _mm512_loadu_pd( imp + j ), z ) );
+	}
+#elif defined(MAFFT_AVX2)
+	{
+		const __m256d z = _mm256_setzero_pd();
+		for( ; j+4<=end; j+=4 )
+			_mm256_storeu_pd( imp + j, _mm256_add_pd( _mm256_loadu_pd( imp + j ), z ) );
+	}
+#elif defined(MAFFT_A64)
+	{
+		const float64x2_t z = vdupq_n_f64( 0.0 );
+		for( ; j+2<=end; j+=2 )
+			vst1q_f64( imp + j, vaddq_f64( vld1q_f64( imp + j ), z ) );
+	}
+#endif
+	for( ; j<end; j++ ) imp[j] += 0.0;
+}
+#endif
+
+/*
+ * imp_match_out_vead() while impclean != 0: imp[j] += impmtx[i1][j] over the tracked range of row
+ * i1 only.  Outside the range impmtx[i1][j] is +0.0, and x + (+0.0) has the bits of x unless x is
+ * -0.0.  imp[] is a match-score row: each element starts at +0.0 and is a sum, which rounding to
+ * nearest never makes -0.0, so without fused multiply-adds it is left alone.  A fused
+ * multiply-add can return -0.0 (a product that underflows), so where MAFFT_CONTRACT_FMA is 1 the
+ * +0.0 is added outside the range as well.
+ */
+static void imp_match_out_vead_tracked( double *imp, int i1, int lgth2 )
+{
+	double *pt = impmtx[i1];
+	double *orig = NULL;
+	int lo = improwlo[i1], hi = improwhi[i1];
+	int a = ( lo < 0 ) ? 0 : ( lo > lgth2 ? lgth2 : lo );
+	int b = ( hi + 1 < a ) ? a : ( hi + 1 > lgth2 ? lgth2 : hi + 1 );
+	int j;
+
+	if( MAFFT_SELFCHECK )
+	{
+		orig = malloc( sizeof( double ) * (size_t)lgth2 );
+		if( !orig ) ErrorExit( "Cannot allocate memory." );
+		memcpy( orig, imp, sizeof( double ) * (size_t)lgth2 );
+	}
+#if MAFFT_CONTRACT_FMA
+	if( a > 0 ) imp_add_zero_range( imp, 0, a );
+#endif
+	j = a;
+#if defined(MAFFT_AVX512)
+	for( ; j+8<=b; j+=8 )
+		_mm512_storeu_pd( imp + j, _mm512_add_pd( _mm512_loadu_pd( imp + j ), _mm512_loadu_pd( pt + j ) ) );
+#elif defined(MAFFT_AVX2)
+	for( ; j+4<=b; j+=4 )
+		_mm256_storeu_pd( imp + j, _mm256_add_pd( _mm256_loadu_pd( imp + j ), _mm256_loadu_pd( pt + j ) ) );
+#elif defined(MAFFT_A64)
+	for( ; j+2<=b; j+=2 )
+		vst1q_f64( imp + j, vaddq_f64( vld1q_f64( imp + j ), vld1q_f64( pt + j ) ) );
+#endif
+	for( ; j<b; j++ ) imp[j] += pt[j];
+#if MAFFT_CONTRACT_FMA
+	if( b < lgth2 ) imp_add_zero_range( imp, b, lgth2 );
+#endif
+	if( MAFFT_SELFCHECK )
+	{
+		for( j=0; j<lgth2; j++ )
+		{
+			double ref = orig[j] + pt[j];
+			if( memcmp( &imp[j], &ref, sizeof( double ) ) )
+				SELFCHECK_FAIL( "row %d, column %d of %d, range [%d,%d]: %.17g, expected %.17g",
+				                i1, j, lgth2, lo, hi, imp[j], ref );
+		}
+		free( orig );
+	}
+}
+
 static void imp_match_out_vead( double *imp, int i1, int lgth2 )
 {
+	if( impclean && i1 >= 0 && i1 < impalloclen && lgth2 > 0 )
+	{
+		imp_match_out_vead_tracked( imp, i1, lgth2 );
+		return;
+	}
 #if FASTMATCHCALC 
 	double *pt = impmtx[i1];
 	while( lgth2-- )
@@ -66,9 +176,46 @@ static void imp_match_out_vead( double *imp, int i1, int lgth2 )
 		*imp++ += pt[j];
 #endif
 }
+
+/*
+ * imp_match_out_vead_tate() while impclean != 0: a cell outside the tracked range of its row is
+ * +0.0, so +0.0 is added without reading the cell.
+ */
+static void imp_match_out_vead_tate_tracked( double *imp, int j1, int lgth1 )
+{
+	double *ref = NULL;
+	int i;
+
+	if( MAFFT_SELFCHECK )
+	{
+		ref = malloc( sizeof( double ) * (size_t)lgth1 );
+		if( !ref ) ErrorExit( "Cannot allocate memory." );
+		for( i=0; i<lgth1; i++ ) ref[i] = imp[i] + impmtx[i][j1];
+	}
+	for( i=0; i<lgth1; i++ )
+	{
+		if( j1 >= improwlo[i] && j1 <= improwhi[i] ) imp[i] += impmtx[i][j1];
+		else imp[i] += 0.0;
+	}
+	if( MAFFT_SELFCHECK )
+	{
+		for( i=0; i<lgth1; i++ )
+		{
+			if( memcmp( &imp[i], &ref[i], sizeof( double ) ) )
+				SELFCHECK_FAIL( "column %d, row %d of %d: %.17g, expected %.17g", j1, i, lgth1, imp[i], ref[i] );
+		}
+		free( ref );
+	}
+}
+
 static void imp_match_out_vead_tate( double *imp, int j1, int lgth1 )
 {
 	int i;
+	if( impclean && lgth1 > 0 )
+	{
+		imp_match_out_vead_tate_tracked( imp, j1, lgth1 );
+		return;
+	}
 	for( i=0; i<lgth1; i++ )
 		*imp++ += impmtx[i][j1];
 }
@@ -76,6 +223,61 @@ static void imp_match_out_vead_tate( double *imp, int j1, int lgth1 )
 void imp_rna( int nseq1, int nseq2, char **seq1, char **seq2, double *eff1, double *eff2, RNApair ***grouprna1, RNApair ***grouprna2, int *gapmap1, int *gapmap2, RNApair *pair )
 {
 	foldrna( nseq1, nseq2, seq1, seq2, eff1, eff2, grouprna1, grouprna2, impmtx, gapmap1, gapmap2, pair );
+	impclean = 0; /* foldrna writes outside the tracked ranges */
+}
+
+/*
+ * fillimp() into impmtx, keeping the state described at improwlo above.  fillimp() clears
+ * impmtx[0 .. lgth1-1][0 .. lgth2-1] and then adds to some of the cells; here the clearing is
+ * limited to the cells that can be different from +0.0, and fillimp_track() does the rest.
+ */
+static void imp_fill_tracked( double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2 )
+{
+	int i, j;
+
+	if( !impclean )
+	{
+		for( i=0; i<impalloclen; i++ )
+		{
+			memset( impmtx[i], 0, sizeof( double ) * (size_t)impalloclen );
+			improwlo[i] = impalloclen;
+			improwhi[i] = -1;
+		}
+	}
+	else
+	{
+		for( i=0; i<impmaxrow; i++ )
+		{
+			if( improwlo[i] <= improwhi[i] )
+			{
+				memset( impmtx[i] + improwlo[i], 0, sizeof( double ) * (size_t)( improwhi[i] - improwlo[i] + 1 ) );
+				improwlo[i] = impalloclen;
+				improwhi[i] = -1;
+			}
+		}
+	}
+	impmaxrow = lgth1;
+	impclean = 1;
+	fillimp_track( impmtx, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist, forscore, orinum1, orinum2, improwlo, improwhi );
+
+	if( MAFFT_SELFCHECK )
+	{
+		double **ref = AllocateFloatMtx( lgth1 + 2, lgth2 + 2 );
+		fillimp( ref, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist, forscore, orinum1, orinum2 );
+		for( i=0; i<lgth1; i++ )
+		{
+			for( j=0; j<lgth2; j++ )
+			{
+				uint64_t b1, b2;
+				memcpy( &b1, &impmtx[i][j], sizeof( double ) );
+				memcpy( &b2, &ref[i][j], sizeof( double ) );
+				if( b1 != b2 || ( b1 && ( j < improwlo[i] || j > improwhi[i] ) ) )
+					SELFCHECK_FAIL( "cell [%d][%d]: %016llx, expected %016llx, range [%d,%d]",
+					                i, j, (unsigned long long)b1, (unsigned long long)b2, improwlo[i], improwhi[i] );
+			}
+		}
+		FreeFloatMtx( ref );
+	}
 }
 
 void imp_match_init_strict( double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2, int *uselh, int *seedinlh1, int *seedinlh2, int nodeid, int nfiles )
@@ -91,8 +293,15 @@ void imp_match_init_strict( double *imp, int clus1, int clus2, int lgth1, int lg
 
 	if( seq1 == NULL )
 	{
-		if( impmtx ) FreeFloatMtx( impmtx );
+		if( impmtx ) FreeFloatMtxBlock( impmtx );
 		impmtx = NULL;
+		fillimp_diag_free();
+		free( improwlo );
+		free( improwhi );
+		improwlo = improwhi = NULL;
+		impclean = 0;
+		impmaxrow = 0;
+		impalloclen = 0;
 //		if( nocount1 ) free( nocount1 );
 //		nocount1 = NULL;
 //		if( nocount2 ) free( nocount2 );
@@ -103,19 +312,29 @@ void imp_match_init_strict( double *imp, int clus1, int clus2, int lgth1, int lg
 
 	if( impalloclen < lgth1 + 2 || impalloclen < lgth2 + 2 )
 	{
-		if( impmtx ) FreeFloatMtx( impmtx );
+		if( impmtx ) FreeFloatMtxBlock( impmtx );
 //		if( nocount1 ) free( nocount1 );
 //		if( nocount2 ) free( nocount2 );
 		impalloclen = MAX( lgth1, lgth2 ) + 2;
-		impmtx = AllocateFloatMtx( impalloclen, impalloclen );
+		impmtx = AllocateFloatMtxBlock( impalloclen );
 //		nocount1 = AllocateCharVec( impalloclen );
 //		nocount2 = AllocateCharVec( impalloclen );
+		free( improwlo );
+		free( improwhi );
+		improwlo = malloc( sizeof( int ) * (size_t)impalloclen );
+		improwhi = malloc( sizeof( int ) * (size_t)impalloclen );
+		if( !improwlo || !improwhi ) ErrorExit( "Cannot allocate memory." );
+		impclean = 0;
+		impmaxrow = impalloclen;
 	}
 
 	if( nodeid == -1 )
-		fillimp( impmtx, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist, forscore, orinum1, orinum2 ); // uselh -> target -> localhomtable. seedinlh12 -> localhom ni haitteiru.
+		imp_fill_tracked( imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist, forscore, orinum1, orinum2 ); // uselh -> target -> localhomtable. seedinlh12 -> localhom ni haitteiru.
 	else
+	{
+		impclean = 0; /* fillimp_file() does not report ranges */
 		fillimp_file( impmtx, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist, forscore, orinum1, orinum2, uselh, seedinlh1, seedinlh2, nodeid, nfiles );
+	}
 }
 
 
@@ -233,14 +452,7 @@ static void match_calc_add( double **scoreingmtx, double *match, double **cpmx1,
 	}
 
 	{
-		for( l=0; l<nalphabets; l++ )
-		{
-			scarr[l] = 0.0;
-			for( j=0; j<nalphabets; j++ )
-//				scarr[l] += n_dis[j][l] * cpmx1[j][i1];
-//				scarr[l] += n_dis_consweight_multi[j][l] * cpmx1[j][i1];
-				scarr[l] += scoreingmtx[j][l] * cpmx1[j][i1];
-		}
+		scarr_fill( scarr, scoreingmtx, cpmx1, i1 );
 		matchpt = match;
 		cpmxpdnptpt = cpmxpdn;
 		cpmxpdptpt = cpmxpd;
@@ -314,6 +526,29 @@ static void match_calc( double **n_dynamicmtx, double *match, double **cpmx1, do
 	if( initialize )
 	{
 		int count = 0;
+#if defined(MAFFT_AVX512)
+		/* the nonzero letters of each column in ascending l, as the loop below finds them */
+		if( nalphabets <= 32 )
+		{
+			unsigned int *cm = malloc( sizeof( unsigned int ) * ( lgth2 + 1 ) ), m;
+			if( !cm ) ErrorExit( "Cannot allocate memory." );
+			cpmx_colmask( cpmx2, nalphabets, lgth2, cm );
+			for( j=0; j<lgth2; j++ )
+			{
+				count = 0;
+				for( m=cm[j]; m; m&=m-1 )
+				{
+					l = __builtin_ctz( m );
+					cpmxpd[j][count] = cpmx2[l][j];
+					cpmxpdn[j][count] = l;
+					count++;
+				}
+				cpmxpdn[j][count] = -1;
+			}
+			free( cm );
+		}
+		else
+#endif
 		for( j=0; j<lgth2; j++ )
 		{
 			count = 0;
@@ -331,14 +566,7 @@ static void match_calc( double **n_dynamicmtx, double *match, double **cpmx1, do
 	}
 
 	{
-		for( l=0; l<nalphabets; l++ )
-		{
-			scarr[l] = 0.0;
-			for( j=0; j<nalphabets; j++ )
-//				scarr[l] += n_dis[j][l] * cpmx1[j][i1];
-//				scarr[l] += n_dis_consweight_multi[j][l] * cpmx1[j][i1];
-				scarr[l] += n_dynamicmtx[j][l] * cpmx1[j][i1];
-		}
+		scarr_fill( scarr, n_dynamicmtx, cpmx1, i1 );
 		matchpt = match;
 		cpmxpdnptpt = cpmxpdn;
 		cpmxpdptpt = cpmxpd;
@@ -396,6 +624,146 @@ static void match_calc( double **n_dynamicmtx, double *match, double **cpmx1, do
 	} 
 	free( scarr );
 #endif
+}
+
+/*
+ * match_row() computes the row that match_calc() computes, without the per-column lists
+ * (doublework, intwork) that match_calc() builds when initialize != 0:
+ *
+ *   scarr[l] = sum over k of mtx[k][l] * cpmx1[k][i1]                       (scarr_fill_masked)
+ *   match[j] = sum over l with cpmx2[l][j] != 0 of scarr[l] * cpmx2[l][j]
+ *
+ * match_calc() adds the terms of match[j] in ascending l, starting from +0.0, and has no term for
+ * a letter whose cpmx2[l][j] is zero.  Here the loop over l is the outer loop and the loop over j
+ * the inner one, so every match[j] receives the same terms in the same order; where cpmx2[l][j]
+ * is zero match[j] keeps its value (the vector code computes the sum for the whole vector and
+ * selects the old value for those elements); and each multiply-add is rounded like MULADD, which
+ * is how the compiler rounds the statement in match_calc().  The row is therefore the same in
+ * every bit.
+ *
+ * mask1 and mask2 are cpmx_active_mask() of cpmx1 and cpmx2, or 0 when that is not known.  A
+ * letter whose bit is clear is +0.0 in every column of its profile, so it has no term and is
+ * skipped.  The columns are processed 256 at a time so that this part of match[] stays in the
+ * first-level cache while the letters are added one after another.
+ */
+static void match_row( double **mtx, double *match, double **cpmx1, double **cpmx2, int i1, int lgth2,
+                       uint32_t mask1, uint32_t mask2 )
+{
+	double sc_loc[32], *sc;
+	double *arow[32];
+	int act[32], nact = 0, a, j0, j;
+
+	if( lgth2 <= 0 ) return;
+	sc = ( nalphabets <= 32 ) ? sc_loc : malloc( sizeof( double ) * (size_t)nalphabets );
+	if( !sc ) ErrorExit( "Cannot allocate memory." );
+	scarr_fill_masked( sc, mtx, cpmx1, i1, mask1 );
+	if( mask2 && nalphabets <= 32 )
+	{
+		uint32_t m;
+		for( m=mask2; m; m&=m-1 )
+		{
+			int l = __builtin_ctz( m );
+			act[nact] = l;
+			arow[nact] = cpmx2[l];
+			nact++;
+		}
+		for( j0=0; j0<lgth2; j0+=256 )
+		{
+			int je = j0 + 256;
+			if( je > lgth2 ) je = lgth2;
+			memset( match + j0, 0, sizeof( double ) * (size_t)( je - j0 ) );
+			for( a=0; a<nact; a++ )
+			{
+				double s = sc[act[a]], *row = arow[a];
+				j = j0;
+#if defined(MAFFT_AVX2_PATHS)
+				{
+					__m256d vs = _mm256_set1_pd( s ), z = _mm256_setzero_pd();
+					for( ; j+4<=je; j+=4 )
+					{
+						__m256d v = _mm256_loadu_pd( row + j );
+						__m256d nz = _mm256_cmp_pd( v, z, _CMP_NEQ_UQ );
+						__m256d acc = _mm256_loadu_pd( match + j );
+						__m256d upd = VMULADD4( vs, v, acc );
+						_mm256_storeu_pd( match + j, _mm256_blendv_pd( acc, upd, nz ) );
+					}
+				}
+#elif defined(MAFFT_A64)
+				{
+					float64x2_t vs = vdupq_n_f64( s ), z = vdupq_n_f64( 0.0 );
+					for( ; j+2<=je; j+=2 )
+					{
+						float64x2_t v = vld1q_f64( row + j );
+						uint64x2_t eq = vceqq_f64( v, z );
+						float64x2_t acc = vld1q_f64( match + j );
+						float64x2_t upd = NMULADD( vs, v, acc );
+						vst1q_f64( match + j, vbslq_f64( eq, acc, upd ) );
+					}
+				}
+#endif
+				for( ; j<je; j++ ) if( row[j] != 0.0 ) match[j] = MULADD( s, row[j], match[j] );
+			}
+		}
+	}
+	else
+	{
+		int l;
+		memset( match, 0, sizeof( double ) * (size_t)lgth2 );
+		for( l=0; l<nalphabets; l++ )
+		{
+			double s = sc[l], *row = cpmx2[l];
+			for( j=0; j<lgth2; j++ ) if( row[j] != 0.0 ) match[j] = MULADD( s, row[j], match[j] );
+		}
+	}
+	if( sc != sc_loc ) free( sc );
+}
+
+/* MAFFT_SELFCHECK: a row against the same sums computed term by term in the order of match_calc(). */
+static void match_row_check( double *match, double **mtx, double **cpmx1, double **cpmx2, int i1, int lgth2 )
+{
+	double *sc = malloc( sizeof( double ) * (size_t)nalphabets );
+	int j, l;
+
+	if( !sc ) ErrorExit( "Cannot allocate memory." );
+	for( l=0; l<nalphabets; l++ )
+	{
+		double s = 0.0;
+		for( j=0; j<nalphabets; j++ ) s = MULADD( mtx[j][l], cpmx1[j][i1], s );
+		sc[l] = s;
+	}
+	for( j=0; j<lgth2; j++ )
+	{
+		double acc = 0.0;
+		for( l=0; l<nalphabets; l++ ) if( cpmx2[l][j] ) acc = MULADD( sc[l], cpmx2[l][j], acc );
+		if( memcmp( &match[j], &acc, sizeof( double ) ) )
+			SELFCHECK_FAIL( "row %d, column %d of %d: %.17g, expected %.17g", i1, j, lgth2, match[j], acc );
+	}
+	free( sc );
+}
+
+/* The match-score rows cached during one call of A__align; see rawrowcache.h. */
+#define A_ROWCACHE_BYTES 8388608
+static TLS mafft_rowcache match_rowcache;
+
+/*
+ * Row i1 >= 1 of the match scores in A__align: copied from the cache if an earlier row with an
+ * identical profile column was stored, otherwise computed by match_row() (usematchrow != 0) or by
+ * match_calc(), and stored for the later rows that have the same column.
+ */
+static void match_calc_cached( double **n_dynamicmtx, double *match, double **cpmx1, double **cpmx2, int i1, int lgth2,
+                               double **doublework, int **intwork, int usematchrow, uint32_t mask1, uint32_t mask2 )
+{
+	int slot = mafft_rowcache_slot( &match_rowcache, i1 );
+
+	if( !mafft_rowcache_load( &match_rowcache, slot, match ) )
+	{
+		if( usematchrow )
+			match_row( n_dynamicmtx, match, cpmx1, cpmx2, i1, lgth2, mask1, mask2 );
+		else
+			match_calc( n_dynamicmtx, match, cpmx1, cpmx2, i1, lgth2, doublework, intwork, 0 );
+		mafft_rowcache_store( &match_rowcache, slot, match );
+	}
+	if( MAFFT_SELFCHECK ) match_row_check( match, n_dynamicmtx, cpmx1, cpmx2, i1, lgth2 );
 }
 
 static void Atracking_localhom( double *impwmpt, double *lasthorizontalw, double *lastverticalw, 
@@ -1083,9 +1451,398 @@ static double Atracking( double *lasthorizontalw, double *lastverticalw,
 	return( wm );
 }
 
+/*
+ * One row of the dynamic programming in A__align when trywarp == 0 and fpenalty_ex == 0.0 (the
+ * default).  The functions below give the results of the original loop over j, which is still
+ * used otherwise, in every bit.
+ *
+ * In that loop the only values carried from cell (i,j-1) to cell (i,j) are mi and mpi, the best
+ * start of a horizontal gap so far and its column.  The loop is split in two steps:
+ *
+ *   1. MI[j], MPI[j] = mi, mpi as cell j uses them.  mi is a running maximum of
+ *      previousw[j-1] + ogcp2[j] * gf1vapre, in which a later value replaces an earlier one when
+ *      it is greater or equal, as the original '>=' does.  The original adds fpenalty_ex to mi
+ *      after every step; with fpenalty_ex == 0.0 this only turns -0.0 into +0.0, which changes no
+ *      comparison, so it is added once to each value that is stored.
+ *   2. The update of cell j from MI[j], MPI[j] and row i-1, with the comparisons ('>' or '>=') in
+ *      the original order.  The cells no longer depend on each other.
+ *
+ * Every a + b * c is computed by MULADD or one of its vector forms, which round as the compiler
+ * rounds the original expression.  Names as in the original loop: prev = previousw,
+ * cur = currentw, ijrow = ijp[i], gf2 = gapfreq2pt, mi0 = the initial mi, ext = fpenalty_ex.
+ *
+ * A_row_fused_avx2() is used in an AVX2 build without AVX-512, A_row_portable() in every other
+ * build.  A_row_original() is the original loop, kept for MAFFT_SELFCHECK.
+ */
+#if defined(MAFFT_AVX2_PATHS) && !defined(MAFFT_AVX512)
+/*
+ * Both steps in one pass over four cells at a time.  Step 1 for four columns is a prefix maximum
+ * over (value, column) pairs, in which a pair replaces the pair on its left when its value is
+ * greater or equal.  This rule is associative, so it is applied inside the four lanes first and
+ * the result is then merged with the carry (cv, ck) from the columns before.  The selection is
+ * done by compare and blend, not by a max instruction, so that a tie, also one between -0.0 and
+ * +0.0, takes the later column as the scalar loop does.  MI[j .. j+3] are the scan results
+ * shifted by one lane with the carry in the first lane; they go to step 2 in registers.  The
+ * last columns are done one at a time.
+ */
+static void A_row_fused_avx2( int i, int lgth2, double *prev, double *cur, double *m, int *mp, int *ijrow,
+                              double *fgcp2, double *ogcp2, double *gf2,
+                              double fgcp1va, double ogcp1va, double gf1va, double gf1vapre, double mi0, double ext )
+{
+	int j = 1, bi = 0, mpi_cur = 0;
+	double best = mi0, mi_cur = mi0, g;
+	__m256d cv = _mm256_set1_pd( best ), mi_carry = cv;
+	__m256d vpre = _mm256_set1_pd( gf1vapre ), vext = _mm256_set1_pd( ext );
+	__m256d vgf1va = _mm256_set1_pd( gf1va ), vfgcp1va = _mm256_set1_pd( fgcp1va ), vogcp1va = _mm256_set1_pd( ogcp1va );
+	__m256d mask0 = _mm256_castsi256_pd( _mm256_setr_epi64x( -1, 0, 0, 0 ) );
+	__m256d mask01 = _mm256_castsi256_pd( _mm256_setr_epi64x( -1, -1, 0, 0 ) );
+	__m128i ck = _mm_set1_epi32( bi ), mpi_carry = ck;
+	__m128i vk = _mm_setr_epi32( 0, 1, 2, 3 ), vfour = _mm_set1_epi32( 4 );
+	__m128i vi = _mm_set1_epi32( i ), vi1 = _mm_set1_epi32( i-1 );
+	__m128i vj = _mm_setr_epi32( 1, 2, 3, 4 );
+
+	for( ; j+4<=lgth2; j+=4 )
+	{
+		__m256d p = _mm256_loadu_pd( prev + j - 1 );
+		__m256d x = VMULADD4( _mm256_loadu_pd( ogcp2 + j ), vpre, p ), e, c, tot, ct, x_ext, mi_vec;
+		__m128i t = vk, f, ttot, mpi_vec;
+		__m256d wm, g1, g3, g4, mv;
+		__m128i ij, mpv;
+
+		/* step 1 within the four lanes: shift by one lane, then by two */
+		e = _mm256_permute4x64_pd( x, 0x90 );
+		f = _mm_alignr_epi8( t, t, 12 );
+		c = _mm256_or_pd( _mm256_cmp_pd( x, e, _CMP_GE_OQ ), mask0 );
+		x = _mm256_blendv_pd( e, x, c );
+		t = _mm_blendv_epi8( f, t, PACKMASK4( c ) );
+
+		e = _mm256_permute2f128_pd( x, x, 0x08 );
+		f = _mm_slli_si128( t, 8 );
+		c = _mm256_or_pd( _mm256_cmp_pd( x, e, _CMP_GE_OQ ), mask01 );
+		x = _mm256_blendv_pd( e, x, c );
+		t = _mm_blendv_epi8( f, t, PACKMASK4( c ) );
+
+		/* merge with the carry from the columns before, and make the next carry */
+		tot = _mm256_permute4x64_pd( x, 0xff );
+		ttot = _mm_shuffle_epi32( t, 0xff );
+		c = _mm256_cmp_pd( x, cv, _CMP_GE_OQ );
+		x = _mm256_blendv_pd( cv, x, c );
+		t = _mm_blendv_epi8( ck, t, PACKMASK4( c ) );
+		x_ext = _mm256_add_pd( x, vext );
+
+		ct = _mm256_cmp_pd( tot, cv, _CMP_GE_OQ );
+		cv = _mm256_blendv_pd( cv, tot, ct );
+		ck = _mm_blendv_epi8( ck, ttot, PACKMASK4( ct ) );
+
+		/* MI[j .. j+3] = { mi_carry, x_ext[0 .. 2] }, MPI[j .. j+3] = { mpi_carry, t[0 .. 2] } */
+		mi_vec = _mm256_blend_pd( _mm256_permute4x64_pd( x_ext, 0x90 ), mi_carry, 0x1 );
+		mpi_vec = _mm_alignr_epi8( t, mpi_carry, 12 );
+		mi_carry = _mm256_add_pd( cv, vext );
+		mpi_carry = ck;
+
+		/* step 2 for cells j .. j+3 */
+		g1 = VMULADD4( _mm256_loadu_pd( fgcp2 + j - 1 ), vgf1va, mi_vec );
+		c = _mm256_cmp_pd( g1, p, _CMP_GT_OQ );
+		wm = _mm256_blendv_pd( p, g1, c );
+		ij = _mm_and_si128( PACKMASK4( c ), _mm_sub_epi32( mpi_vec, vj ) );
+
+		mv = _mm256_loadu_pd( m + j );
+		mpv = _mm_loadu_si128( (__m128i *)( mp + j ) );
+		g3 = VMULADD4( vfgcp1va, _mm256_loadu_pd( gf2 + j ), mv );
+		c = _mm256_cmp_pd( g3, wm, _CMP_GT_OQ );
+		wm = _mm256_blendv_pd( wm, g3, c );
+		ij = _mm_blendv_epi8( ij, _mm_sub_epi32( vi, mpv ), PACKMASK4( c ) );
+
+		g4 = VMULADD4( vogcp1va, _mm256_loadu_pd( gf2 + j - 1 ), p );
+		c = _mm256_cmp_pd( g4, mv, _CMP_GE_OQ );
+		_mm256_storeu_pd( m + j, _mm256_add_pd( _mm256_blendv_pd( mv, g4, c ), vext ) );
+		_mm_storeu_si128( (__m128i *)( mp + j ), _mm_blendv_epi8( mpv, vi1, PACKMASK4( c ) ) );
+
+		_mm256_storeu_pd( cur + j, _mm256_add_pd( _mm256_loadu_pd( cur + j ), wm ) );
+		_mm_storeu_si128( (__m128i *)( ijrow + j ), ij );
+		vk = _mm_add_epi32( vk, vfour );
+		vj = _mm_add_epi32( vj, vfour );
+	}
+	best = _mm256_cvtsd_f64( cv );
+	bi = _mm_cvtsi128_si32( ck );
+	mi_cur = _mm256_cvtsd_f64( mi_carry );
+	mpi_cur = _mm_cvtsi128_si32( mpi_carry );
+
+	for( ; j<=lgth2; j++ )
+	{
+		double p = prev[j-1], wm = p;
+		int ij = 0;
+		g = MULADD( fgcp2[j-1], gf1va, mi_cur );
+		if( g > wm ) { wm = g; ij = -( j - mpi_cur ); }
+		if( j < lgth2 )
+		{
+			g = MULADD( ogcp2[j], gf1vapre, p );
+			if( g >= best ) { best = g; bi = j-1; }
+			mi_cur = best + ext; mpi_cur = bi;
+		}
+		g = MULADD( fgcp1va, gf2[j], m[j] );
+		if( g > wm ) { wm = g; ij = +( i - mp[j] ); }
+		g = MULADD( ogcp1va, gf2[j-1], p );
+		if( g >= m[j] ) { m[j] = g; mp[j] = i-1; }
+		m[j] += ext;
+		cur[j] += wm;
+		ijrow[j] = ij;
+	}
+}
+#else
+/* The two steps one after the other, with MI[] and MPI[] in memory. */
+static void A_row_portable( int i, int lgth2, double *prev, double *cur, double *m, int *mp, int *ijrow,
+                            double *fgcp2, double *ogcp2, double *gf2,
+                            double fgcp1va, double ogcp1va, double gf1va, double gf1vapre, double mi0, double ext,
+                            double *MI, int *MPI )
+{
+	int j, bi = 0;
+	double best = mi0, g;
+
+	MI[1] = mi0; MPI[1] = 0;
+	j = 1;
+#if defined(MAFFT_AVX512)
+	/* The running best as a prefix scan over (value, position) pairs, 8 at a time: a later pair
+	   replaces an earlier one only if its value is greater or equal (ties take the later, as
+	   '>='), which is associative, so three shift+compare+blend steps (and the carry from the
+	   previous block) give each lane exactly the scalar loop's best and bi.  Blends, not max, so
+	   ties between -0 and +0 resolve as in the scalar loop. */
+	{
+		__m512d cv = _mm512_set1_pd( best ), vpre = _mm512_set1_pd( gf1vapre ), vext = _mm512_set1_pd( ext );
+		__m256i ck = _mm256_set1_epi32( bi ), vk = _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 ), veight = _mm256_set1_epi32( 8 );
+		for( ; j+8<=lgth2; j+=8 )
+		{
+			__m512d x = VMULADD( _mm512_loadu_pd( ogcp2 + j ), vpre, _mm512_loadu_pd( prev + j - 1 ) ), e;
+			__m256i t = vk, f;
+			__mmask8 c;
+			e = _mm512_castsi512_pd( _mm512_alignr_epi64( _mm512_castpd_si512( x ), _mm512_castpd_si512( cv ), 7 ) ); f = _mm256_alignr_epi32( t, ck, 7 );
+			c = _mm512_cmp_pd_mask( x, e, _CMP_GE_OQ ); x = _mm512_mask_blend_pd( c, e, x ); t = _mm256_mask_blend_epi32( c, f, t );
+			e = _mm512_castsi512_pd( _mm512_alignr_epi64( _mm512_castpd_si512( x ), _mm512_castpd_si512( cv ), 6 ) ); f = _mm256_alignr_epi32( t, ck, 6 );
+			c = _mm512_cmp_pd_mask( x, e, _CMP_GE_OQ ); x = _mm512_mask_blend_pd( c, e, x ); t = _mm256_mask_blend_epi32( c, f, t );
+			e = _mm512_castsi512_pd( _mm512_alignr_epi64( _mm512_castpd_si512( x ), _mm512_castpd_si512( cv ), 4 ) ); f = _mm256_alignr_epi32( t, ck, 4 );
+			c = _mm512_cmp_pd_mask( x, e, _CMP_GE_OQ ); x = _mm512_mask_blend_pd( c, e, x ); t = _mm256_mask_blend_epi32( c, f, t );
+			c = _mm512_cmp_pd_mask( x, cv, _CMP_GE_OQ ); x = _mm512_mask_blend_pd( c, cv, x ); t = _mm256_mask_blend_epi32( c, ck, t );
+			_mm512_storeu_pd( MI + j + 1, _mm512_add_pd( x, vext ) );
+			_mm256_storeu_si256( (__m256i *)( MPI + j + 1 ), t );
+			cv = _mm512_permutexvar_pd( _mm512_set1_epi64( 7 ), x );
+			ck = _mm256_permutexvar_epi32( _mm256_set1_epi32( 7 ), t );
+			vk = _mm256_add_epi32( vk, veight );
+		}
+		best = _mm512_cvtsd_f64( cv ); bi = _mm256_cvtsi256_si32( ck );
+	}
+#endif
+	for( ; j<lgth2; j++ )
+	{
+		g = MULADD( ogcp2[j], gf1vapre, prev[j-1] );
+		if( g >= best ) { best = g; bi = j-1; }
+		MI[j+1] = best + ext; MPI[j+1] = bi;
+	}
+
+	j = 1;
+#if defined(MAFFT_A64)
+	/* NMULADD rounds like MULADD. */
+	{
+		float64x2_t vgf1va = vdupq_n_f64( gf1va ), vfgcp1va = vdupq_n_f64( fgcp1va ), vogcp1va = vdupq_n_f64( ogcp1va ), vext = vdupq_n_f64( ext );
+		int32x2_t vi = vdup_n_s32( i ), vi1 = vdup_n_s32( i-1 ), vzero = vdup_n_s32( 0 ), vtwo = vdup_n_s32( 2 );
+		int32x2_t vj = { 1, 2 };
+		for( ; j+1<=lgth2; j+=2 )
+		{
+			float64x2_t p = vld1q_f64( prev + j - 1 );
+			float64x2_t wm, g1, g3, g4, mv;
+			uint64x2_t c;
+			int32x2_t ij, mpv;
+
+			g1 = NMULADD( vld1q_f64( fgcp2 + j - 1 ), vgf1va, vld1q_f64( MI + j ) );
+			c = vcgtq_f64( g1, p );
+			wm = vbslq_f64( c, g1, p );
+			ij = vbsl_s32( vmovn_u64( c ), vsub_s32( vld1_s32( MPI + j ), vj ), vzero );
+
+			mv = vld1q_f64( m + j );
+			mpv = vld1_s32( mp + j );
+			g3 = NMULADD( vfgcp1va, vld1q_f64( gf2 + j ), mv );
+			c = vcgtq_f64( g3, wm );
+			wm = vbslq_f64( c, g3, wm );
+			ij = vbsl_s32( vmovn_u64( c ), vsub_s32( vi, mpv ), ij );
+
+			g4 = NMULADD( vogcp1va, vld1q_f64( gf2 + j - 1 ), p );
+			c = vcgeq_f64( g4, mv );
+			vst1q_f64( m + j, vaddq_f64( vbslq_f64( c, g4, mv ), vext ) );
+			vst1_s32( mp + j, vbsl_s32( vmovn_u64( c ), vi1, mpv ) );
+
+			vst1q_f64( cur + j, vaddq_f64( vld1q_f64( cur + j ), wm ) );
+			vst1_s32( ijrow + j, ij );
+			vj = vadd_s32( vj, vtwo );
+		}
+	}
+#elif defined(MAFFT_AVX512)
+	/* The same, 8 cells at a time; VMULADD rounds like MULADD. */
+	{
+		__m512d vgf1va = _mm512_set1_pd( gf1va ), vfgcp1va = _mm512_set1_pd( fgcp1va ), vogcp1va = _mm512_set1_pd( ogcp1va ), vext = _mm512_set1_pd( ext );
+		__m256i vi = _mm256_set1_epi32( i ), vi1 = _mm256_set1_epi32( i-1 ), veight = _mm256_set1_epi32( 8 );
+		__m256i vj = _mm256_setr_epi32( 1, 2, 3, 4, 5, 6, 7, 8 );
+		for( ; j+7<=lgth2; j+=8 )
+		{
+			__m512d p = _mm512_loadu_pd( prev + j - 1 );
+			__m512d wm, g1, g3, g4, mv;
+			__mmask8 c;
+			__m256i ij, mpv;
+
+			g1 = VMULADD( _mm512_loadu_pd( fgcp2 + j - 1 ), vgf1va, _mm512_loadu_pd( MI + j ) );
+			c = _mm512_cmp_pd_mask( g1, p, _CMP_GT_OQ );
+			wm = _mm512_mask_blend_pd( c, p, g1 );
+			ij = _mm256_maskz_sub_epi32( c, _mm256_loadu_si256( (__m256i *)( MPI + j ) ), vj );
+
+			mv = _mm512_loadu_pd( m + j );
+			mpv = _mm256_loadu_si256( (__m256i *)( mp + j ) );
+			g3 = VMULADD( vfgcp1va, _mm512_loadu_pd( gf2 + j ), mv );
+			c = _mm512_cmp_pd_mask( g3, wm, _CMP_GT_OQ );
+			wm = _mm512_mask_blend_pd( c, wm, g3 );
+			ij = _mm256_mask_blend_epi32( c, ij, _mm256_sub_epi32( vi, mpv ) );
+
+			g4 = VMULADD( vogcp1va, _mm512_loadu_pd( gf2 + j - 1 ), p );
+			c = _mm512_cmp_pd_mask( g4, mv, _CMP_GE_OQ );
+			_mm512_storeu_pd( m + j, _mm512_add_pd( _mm512_mask_blend_pd( c, mv, g4 ), vext ) );
+			_mm256_storeu_si256( (__m256i *)( mp + j ), _mm256_mask_blend_epi32( c, mpv, vi1 ) );
+
+			_mm512_storeu_pd( cur + j, _mm512_add_pd( _mm512_loadu_pd( cur + j ), wm ) );
+			_mm256_storeu_si256( (__m256i *)( ijrow + j ), ij );
+			vj = _mm256_add_epi32( vj, veight );
+		}
+	}
+#endif
+	for( ; j<=lgth2; j++ )
+	{
+		double p = prev[j-1], wm = p;
+		int ij = 0;
+		g = MULADD( fgcp2[j-1], gf1va, MI[j] );
+		if( g > wm ) { wm = g; ij = -( j - MPI[j] ); }
+		g = MULADD( fgcp1va, gf2[j], m[j] );
+		if( g > wm ) { wm = g; ij = +( i - mp[j] ); }
+		g = MULADD( ogcp1va, gf2[j-1], p );
+		if( g >= m[j] ) { m[j] = g; mp[j] = i-1; }
+		m[j] += ext;
+		cur[j] += wm;
+		ijrow[j] = ij;
+	}
+}
+#endif
+
+/*
+ * The original loop over j of A__align for this case, written with indices instead of pointers.
+ * (The original also updates mi in the last column, where it is no longer used.)
+ */
+static void A_row_original( int i, int lgth2, double *prev, double *cur, double *m, int *mp, int *ijrow,
+                            double *fgcp2, double *ogcp2, double *gf2,
+                            double fgcp1va, double ogcp1va, double gf1va, double gf1vapre, double mi0, double ext )
+{
+	double mi = mi0, g;
+	int mpi = 0, j;
+
+	for( j=1; j<=lgth2; j++ )
+	{
+		double p = prev[j-1], wm = p;
+		int ij = 0;
+		g = MULADD( fgcp2[j-1], gf1va, mi );
+		if( g > wm ) { wm = g; ij = -( j - mpi ); }
+		if( j < lgth2 )
+		{
+			g = MULADD( ogcp2[j], gf1vapre, p );
+			if( g >= mi ) { mi = g; mpi = j-1; }
+			mi += ext;
+		}
+		g = MULADD( fgcp1va, gf2[j], m[j] );
+		if( g > wm ) { wm = g; ij = +( i - mp[j] ); }
+		g = MULADD( ogcp1va, gf2[j-1], p );
+		if( g >= m[j] ) { m[j] = g; mp[j] = i-1; }
+		m[j] += ext;
+		cur[j] += wm;
+		ijrow[j] = ij;
+	}
+}
+
+static void A_row( int i, int lgth2, double *prev, double *cur, double *m, int *mp, int *ijrow,
+                   double *fgcp2, double *ogcp2, double *gf2,
+                   double fgcp1va, double ogcp1va, double gf1va, double gf1vapre, double mi0, double ext,
+                   double *MI, int *MPI )
+{
+	size_t n = (size_t)lgth2 + 1;
+	double *rcur = NULL, *rm = NULL;
+	int *rmp = NULL, *rij = NULL;
+	int j;
+
+	if( MAFFT_SELFCHECK && lgth2 > 0 )
+	{
+		rcur = malloc( sizeof( double ) * n );
+		rm = malloc( sizeof( double ) * n );
+		rmp = malloc( sizeof( int ) * n );
+		rij = malloc( sizeof( int ) * n );
+		if( !rcur || !rm || !rmp || !rij ) ErrorExit( "Cannot allocate memory." );
+		memcpy( rcur, cur, sizeof( double ) * n );
+		memcpy( rm, m, sizeof( double ) * n );
+		memcpy( rmp, mp, sizeof( int ) * n );
+		A_row_original( i, lgth2, prev, rcur, rm, rmp, rij, fgcp2, ogcp2, gf2,
+		                fgcp1va, ogcp1va, gf1va, gf1vapre, mi0, ext );
+	}
+#if defined(MAFFT_AVX2_PATHS) && !defined(MAFFT_AVX512)
+	A_row_fused_avx2( i, lgth2, prev, cur, m, mp, ijrow, fgcp2, ogcp2, gf2,
+	                  fgcp1va, ogcp1va, gf1va, gf1vapre, mi0, ext );
+#else
+	A_row_portable( i, lgth2, prev, cur, m, mp, ijrow, fgcp2, ogcp2, gf2,
+	                fgcp1va, ogcp1va, gf1va, gf1vapre, mi0, ext, MI, MPI );
+#endif
+	if( MAFFT_SELFCHECK && lgth2 > 0 )
+	{
+		for( j=1; j<=lgth2; j++ )
+		{
+			if( memcmp( &cur[j], &rcur[j], sizeof( double ) ) || memcmp( &m[j], &rm[j], sizeof( double ) ) ||
+			    mp[j] != rmp[j] || ijrow[j] != rij[j] )
+				SELFCHECK_FAIL( "row %d, column %d of %d: cur %.17g / %.17g, m %.17g / %.17g, mp %d / %d, ijp %d / %d",
+				                i, j, lgth2, cur[j], rcur[j], m[j], rm[j], mp[j], rmp[j], ijrow[j], rij[j] );
+		}
+		free( rcur );
+		free( rm );
+		free( rmp );
+		free( rij );
+	}
+}
+
+/*
+ * gapcountf() for a group whose profile cpmx has already been computed by cpmx_calc_new():
+ * freq[i] = the sum of eff[j] over the sequences j that have a gap in column i.  cpmx_calc_new()
+ * formed the same sum, eff[j] added in ascending j starting from +0.0, in the row of the gap
+ * character, so that row is copied instead of reading the sequences again.  This needs a row
+ * that no other character shares (mafft_gap_bin_unique() >= 0); otherwise gapcountf() is called.
+ */
+static void gapcountf_cpmx( double *freq, double **cpmx, char **seq, int nseq, double *eff, int lgth )
+{
+	int gb = mafft_gap_bin_unique();
+	int i;
+
+	if( gb < 0 )
+	{
+		gapcountf( freq, seq, nseq, eff, lgth );
+		return;
+	}
+	for( i=0; i<lgth; i++ ) freq[i] = cpmx[gb][i];
+	if( MAFFT_SELFCHECK && lgth > 0 )
+	{
+		double *ref = malloc( sizeof( double ) * (size_t)lgth );
+		if( !ref ) ErrorExit( "Cannot allocate memory." );
+		gapcountf( ref, seq, nseq, eff, lgth );
+		if( memcmp( freq, ref, sizeof( double ) * (size_t)lgth ) )
+			SELFCHECK_FAIL( "gap frequencies of %d sequences, %d columns", nseq, lgth );
+		free( ref );
+	}
+}
+
 double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **seq1, char **seq2, double *eff1, double *eff2, int icyc, int jcyc, int alloclen, int constraint, double *impmatch, char *sgap1, char *sgap2, char *egap1, char *egap2, int *chudanpt, int chudanref, int *chudanres, int headgp, int tailgp, int firstmem, int calledbyfulltreebase, double ***cpmxchild0, double ***cpmxchild1, double ***cpmxresult, double orieff1, double orieff2 )
 /* score no keisan no sai motokaraaru gap no atukai ni mondai ga aru */
 {
+	static TLS double *rowMI = NULL;
+	static TLS int *rowMPI = NULL;
+	static TLS int rowalloc = 0;
+	uint32_t mask1, mask2;
+	int usematchrow;
 
 	int reuseprofiles;
 	static TLS int previousfirstlen; // 2016/Feb/1 // MEMBER NO CHECK GA HITSUYOU!!!!
@@ -1172,6 +1929,12 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 
 	if( seq1 == NULL )
 	{
+		mafft_rowcache_clear( &match_rowcache );
+		free( rowMI );
+		free( rowMPI );
+		rowMI = NULL;
+		rowMPI = NULL;
+		rowalloc = 0;
 		if( orlgth1 )
 		{
 //			fprintf( stderr, "## Freeing local arrays in A__align\n" );
@@ -1491,7 +2254,7 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 			cpmx_calc_new( seq1, *cpmx1pt, eff1, lgth1, icyc );
 
 			gapfreq1pt = gapfreq1;
-			gapcountf( gapfreq1pt, seq1, icyc, eff1, lgth1 );
+			gapcountf_cpmx( gapfreq1pt, *cpmx1pt, seq1, icyc, eff1, lgth1 );
 			for( i=0; i<lgth1; i++ ) gapfreq1pt[i] = 1.0 - gapfreq1pt[i];
 
 			ogcp1opt = ogcp1o;
@@ -1515,7 +2278,7 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 			cpmx_calc_new( seq2, *cpmx2pt, eff2, lgth2, jcyc );
 
 			gapfreq2pt = gapfreq2;
-			gapcountf( gapfreq2pt, seq2, jcyc, eff2, lgth2 );
+			gapcountf_cpmx( gapfreq2pt, *cpmx2pt, seq2, jcyc, eff2, lgth2 );
 			for( i=0; i<lgth2; i++ ) gapfreq2pt[i] = 1.0 - gapfreq2pt[i];
 
 			ogcp2opt = ogcp2o;
@@ -1556,11 +2319,9 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 
 		if( sgap1 )
 		{
-			new_OpeningGapCount( ogcp1opt, icyc, seq1, eff1, lgth1, sgap1 );
-			new_FinalGapCount( fgcp1opt, icyc, seq1, eff1, lgth1, egap1 );
+			new_OpenFinalGapCount( ogcp1opt, fgcp1opt, icyc, seq1, eff1, lgth1, sgap1, egap1 );
 	
-			new_OpeningGapCount( ogcp2opt, jcyc, seq2, eff2, lgth2, sgap2 );
-			new_FinalGapCount( fgcp2opt, jcyc, seq2, eff2, lgth2, egap2 );
+			new_OpenFinalGapCount( ogcp2opt, fgcp2opt, jcyc, seq2, eff2, lgth2, sgap2, egap2 );
 	
 			outgapcount( &headgapfreq1, icyc, sgap1, eff1 );
 			outgapcount( &headgapfreq2, jcyc, sgap2, eff2 );
@@ -1594,8 +2355,8 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 			if( reuseprofiles )
 				gapcountadd( gapfreq1pt, seq1, icyc, eff1, lgth1 );
 			else
-				gapcountf( gapfreq1pt, seq1, icyc, eff1, lgth1 );
-			gapcountf( gapfreq2pt, seq2, jcyc, eff2, lgth2 );
+				gapcountf_cpmx( gapfreq1pt, *cpmx1pt, seq1, icyc, eff1, lgth1 );
+			gapcountf_cpmx( gapfreq2pt, *cpmx2pt, seq2, jcyc, eff2, lgth2 );
 			for( i=0; i<lgth1+1; i++ ) gapfreq1pt[i] = 1.0 - gapfreq1pt[i];
 			for( i=0; i<lgth2+1; i++ ) gapfreq2pt[i] = 1.0 - gapfreq2pt[i];
 			headgapfreq1 = 1.0 - headgapfreq1;
@@ -1696,11 +2457,25 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 	currentw = w1;
 	previousw = w2;
 
-	match_calc( n_dynamicmtx, initverticalw, *cpmx2pt, *cpmx1pt, 0, lgth1, doublework, intwork, 1 );
+	mask1 = cpmx_active_mask( *cpmx1pt, lgth1 );
+	mask2 = cpmx_active_mask( *cpmx2pt, lgth2 );
+	match_row( n_dynamicmtx, initverticalw, *cpmx2pt, *cpmx1pt, 0, lgth1, mask2, mask1 );
+	if( MAFFT_SELFCHECK ) match_row_check( initverticalw, n_dynamicmtx, *cpmx2pt, *cpmx1pt, 0, lgth1 );
 	if( constraint )
 		imp_match_out_vead_tate( initverticalw, 0, lgth1 ); // 060306
 
-	match_calc( n_dynamicmtx, currentw, *cpmx1pt, *cpmx2pt, 0, lgth2, doublework, intwork, 1 );
+	/* match_row() for the rows when the second profile uses few letters (or there are few rows);
+	   otherwise match_calc(), whose per-column lists are then worth building. */
+	usematchrow = ( lgth1 <= 4 || ( mask2 && nalphabets <= 32 && __builtin_popcount( mask2 ) <= 8 ) );
+	if( usematchrow )
+		match_row( n_dynamicmtx, currentw, *cpmx1pt, *cpmx2pt, 0, lgth2, mask1, mask2 );
+	else
+		match_calc( n_dynamicmtx, currentw, *cpmx1pt, *cpmx2pt, 0, lgth2, doublework, intwork, 1 );
+	if( MAFFT_SELFCHECK ) match_row_check( currentw, n_dynamicmtx, *cpmx1pt, *cpmx2pt, 0, lgth2 );
+	if( lgth1 > 4 )
+		mafft_rowcache_prepare( &match_rowcache, *cpmx1pt, lgth1, lgth2, nalphabets, mask1, A_ROWCACHE_BYTES );
+	else
+		mafft_rowcache_reset( &match_rowcache );
 	if( constraint )
 		imp_match_out_vead( currentw, 0, lgth2 ); // 060306
 #if 0 // -> tbfast.c // impossible
@@ -1785,6 +2560,15 @@ double A__align( double **n_dynamicmtx, int penalty_l, int penalty_ex_l, char **
 		lastverticalw[0] = currentw[lgth2-1];
 
 	if( tailgp ) lasti = lgth1+1; else lasti = lgth1;
+	if( rowalloc < lgth2+2 )
+	{
+		free( rowMI );
+		free( rowMPI );
+		rowalloc = lgth2+2;
+		rowMI = malloc( sizeof( double ) * rowalloc );
+		rowMPI = malloc( sizeof( int ) * rowalloc );
+		if( !rowMI || !rowMPI ) ErrorExit( "Cannot allocate memory." );
+	}
 	lastj = lgth2+1;
 
 #if XXXXXXX
@@ -1828,7 +2612,8 @@ for( i=0; i<lgth2; i++ )
 
 		previousw[0] = initverticalw[i-1];
 
-		match_calc( n_dynamicmtx, currentw, *cpmx1pt, *cpmx2pt, i, lgth2, doublework, intwork, 0 );
+		match_calc_cached( n_dynamicmtx, currentw, *cpmx1pt, *cpmx2pt, i, lgth2, doublework, intwork,
+		                   usematchrow, ( i < lgth1 ) ? mask1 : 0u, mask2 );
 #if XXXXXXX
 fprintf( stderr, "\n" );
 fprintf( stderr, "i=%d\n", i );
@@ -1895,6 +2680,14 @@ fprintf( stderr, "\n" );
 		}
 
 
+#if USE_PENALTY_EX
+		if( !trywarp && fpenalty_ex == 0.0 )
+		{
+			A_row( i, lgth2, previousw, currentw, m, mp, ijp[i], fgcp2, ogcp2, gapfreq2pt,
+			       fgcp1va, ogcp1va, gf1va, gf1vapre, mi, fpenalty_ex, rowMI, rowMPI );
+			goto A_rowdone;
+		}
+#endif
 		for( j=1; j<lastj; j++ )
 		{
 #ifdef xxxenablemultithread
@@ -2012,6 +2805,9 @@ fprintf( stderr, "\n" );
 			gf2ptpre++;
 			gf2pt++;
 		}
+#if USE_PENALTY_EX
+A_rowdone:
+#endif
 		lastverticalw[i] = currentw[lgth2-1];
 
 		if( trywarp )

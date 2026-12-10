@@ -180,6 +180,56 @@ void cpmx_calc_add( char **seq, double **cpmx, double *eff, int lgth, int clus )
 #endif
 }
 
+/*
+ * The loop of cpmx_calc_new() over the columns of one sequence, cpmx[amino_n[s[j]]][j] += feff,
+ * for as many whole blocks of MAFFT_BM_BYTES columns as lgth holds.  A block of gaps is one
+ * vector add in the gap row; with MAFFT_BM_PERCHAR the columns holding each character c of a
+ * mixed block get feff added in c's row at once (mafft_bm_addmask), otherwise a mixed block is
+ * done element by element.  Every cell still receives one addition per sequence, in sequence
+ * order.  Returns the number of columns done; the caller does the rest.  If mask is not NULL,
+ * bit ( l & 31 ) of *mask is set for every row l that received an addition.
+ */
+static inline int cpmx_add_blocks( double **cpmx, const unsigned char *s, double feff, int lgth, uint32_t *mask )
+{
+	int j = 0;
+#if defined(MAFFT_BM_BYTES)
+	int gapbin = (unsigned char)amino_n['-'];
+	for( ; j+MAFFT_BM_BYTES<=lgth; j+=MAFFT_BM_BYTES )
+	{
+		unsigned long long rest = MAFFT_BM_ALL;
+		if( mafft_bm_eq( s + j, '-' ) == MAFFT_BM_ALL )
+		{
+			mafft_bm_addmask( cpmx[gapbin] + j, MAFFT_BM_ALL, feff );
+			if( mask ) *mask |= 1u << ( gapbin & 31 );
+			continue;
+		}
+#if defined(MAFFT_BM_PERCHAR)
+		while( rest )
+		{
+			unsigned char c = s[j+MAFFT_BM_INDEX( rest )];
+			unsigned long long m = mafft_bm_eq( s + j, c ) & rest;
+			int b = (unsigned char)amino_n[c];
+			rest &= ~m;
+			mafft_bm_addmask( cpmx[b] + j, m, feff );
+			if( mask ) *mask |= 1u << ( b & 31 );
+		}
+#else
+		{
+			int q;
+			(void)rest;
+			for( q=j; q<j+MAFFT_BM_BYTES; q++ )
+			{
+				int b = (unsigned char)amino_n[s[q]];
+				cpmx[b][q] += feff;
+				if( mask ) *mask |= 1u << ( b & 31 );
+			}
+		}
+#endif
+	}
+#endif
+	return( j );
+}
+
 void cpmx_calc_new( char **seq, double **cpmx, double *eff, int lgth, int clus ) // summ eff must be 1.0
 {
 	int  i, j, k;
@@ -201,11 +251,72 @@ void cpmx_calc_new( char **seq, double **cpmx, double *eff, int lgth, int clus )
 		feff = (double)eff[k];
 		seqpt = seq[k];
 //		fprintf( stderr, "seqpt = %s, lgth=%d\n", seqpt, lgth );
-		for( j=0; j<lgth; j++ )
+		j = cpmx_add_blocks( cpmx, (unsigned char *)seqpt, feff, lgth, NULL );
+		seqpt += j;
+		for( ; j<lgth; j++ )
 		{
 			cpmx[(unsigned char)amino_n[(unsigned char)*seqpt++]][j] += feff;
 		}
 	}
+}
+
+/* cpmx_calc_new(), also returning the mask of the rows that received an addition (bit l for row
+   l); every other row is +0.0 in all columns.  Returns 0, meaning nothing is known, when
+   nalphabets > 32. */
+uint32_t cpmx_calc_new_mask( char **seq, double **cpmx, double *eff, int lgth, int clus )
+{
+	int j, k;
+	double feff;
+	uint32_t mask = 0;
+
+	for( j=0; j<nalphabets; j++ )
+		memset( cpmx[j], 0, sizeof( double ) * (size_t)lgth );
+	for( k=0; k<clus; k++ )
+	{
+		unsigned char *s = (unsigned char *)seq[k];
+		feff = (double)eff[k];
+		j = cpmx_add_blocks( cpmx, s, feff, lgth, &mask );
+		for( ; j<lgth; j++ )
+		{
+			int b = (unsigned char)amino_n[s[j]];
+			cpmx[b][j] += feff;
+			mask |= 1u << ( b & 31 );
+		}
+	}
+	return( ( nalphabets <= 32 ) ? mask : 0u );
+}
+
+/* The mask of the rows l of cpmx that hold a value other than +0.0 in columns 0 .. lgth-1
+   (bit l; 0 when nalphabets > 32 or lgth <= 0). */
+uint32_t cpmx_active_mask( double **cpmx, int lgth )
+{
+	uint32_t mask = 0;
+	int l, j;
+	if( nalphabets > 32 || lgth <= 0 ) return( 0u );
+	for( l=0; l<nalphabets; l++ )
+	{
+		double *row = cpmx[l];
+		int any = 0;
+		j = 0;
+#if defined(MAFFT_AVX2_PATHS)
+		for( ; j+4<=lgth; j+=4 )
+		{
+			__m256i v = _mm256_loadu_si256( (__m256i *)( row + j ) );
+			if( !_mm256_testz_si256( v, v ) ) { any = 1; break; }
+		}
+#endif
+		if( !any )
+		{
+			for( ; j<lgth; j++ )
+			{
+				uint64_t b;
+				memcpy( &b, row + j, sizeof( b ) );
+				if( b ) { any = 1; break; }
+			}
+		}
+		if( any ) mask |= (1u << l);
+	}
+	return( mask );
 }
 void MScpmx_calc_new( char **seq, double **cpmx, double *eff, int lgth, int clus ) // summ eff must be 1.0
 {

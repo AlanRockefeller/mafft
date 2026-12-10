@@ -1,7 +1,14 @@
+#if defined(__linux__)
+#define _DEFAULT_SOURCE /* for madvise() and MADV_HUGEPAGE in <sys/mman.h> */
+#endif
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include "mtxutl.h"
 
 void MtxuntDouble( double **mtx, int n )
@@ -169,6 +176,50 @@ double **AllocateFloatHalfMtx( int ll1 )
 	}
 	mtx[ll1] = NULL;
 	return( mtx );
+}
+
+/*
+ * An n x n matrix of doubles, all zero, in one block: the rows have a fixed stride (a multiple of
+ * 8 doubles) and the block is aligned to 2 MB and, on Linux, advised for transparent huge pages.
+ * For a matrix that is walked in an order that touches a different row at every step, which with
+ * 4 KB pages costs a TLB miss for most steps.  Used like AllocateFloatMtx( n, n ); freed with
+ * FreeFloatMtxBlock().
+ */
+double **AllocateFloatMtxBlock( int n )
+{
+	size_t stride = ( (size_t)n + 7 ) & ~(size_t)7;
+	size_t size = stride * (size_t)n * sizeof( double );
+	size_t huge = (size_t)1 << 21;
+	double **mtx;
+	char *block, *first;
+	int i;
+
+	mtx = (double **)calloc( (size_t)n + 2, sizeof( double * ) );
+	block = (char *)calloc( 1, size + huge );
+	if( mtx == NULL || block == NULL )
+	{
+		fprintf( stderr, "Cannot allocate %d x %d double matrix.\n", n, n );
+		exit( 1 );
+	}
+	first = (char *)( ( (uintptr_t)block + huge - 1 ) & ~(uintptr_t)( huge - 1 ) );
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+	madvise( first, ( size + huge - 1 ) & ~( huge - 1 ), MADV_HUGEPAGE );
+#endif
+	for( i=0; i<n; i++ ) mtx[i] = (double *)first + stride * (size_t)i;
+	mtx[n] = NULL;
+	mtx[n+1] = (double *)block; /* what FreeFloatMtxBlock() frees */
+	return( mtx );
+}
+
+void FreeFloatMtxBlock( double **mtx )
+{
+	int n;
+
+	if( mtx == NULL ) return;
+	for( n=0; mtx[n]; n++ )
+		;
+	free( mtx[n+1] );
+	free( mtx );
 }
 
 double **AllocateFloatMtx( int ll1, int ll2 )

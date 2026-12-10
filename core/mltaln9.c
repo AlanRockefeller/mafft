@@ -17522,6 +17522,664 @@ void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int
 #endif
 }
 
+/*
+ * fillimp_track(): fillimp() for the callers that keep impmtx zero between calls.
+ *
+ * fillimp() above zeroes lgth1 x lgth2 cells and then walks every segment (LocalHom) of every
+ * pair of rows, adding importance * weight to one cell for each pair of residues of the segment.
+ * Salignmm.c and partSalignmm.c call it for every alignment of two groups, with a matrix of which
+ * only a narrow band ends up nonzero.  fillimp_track() takes a matrix that is +0.0 everywhere on
+ * entry, does not zero it, and reports for each row i a column range [rowlo[i], rowhi[i]] that
+ * contains every cell of the row that is not +0.0 afterwards.  The caller treats the cells
+ * outside the ranges as the +0.0 they are and zeroes only the ranges before the next call.  Every
+ * cell has the bits that fillimp() gives it.
+ *
+ * fillimp_fast() makes the additions of fillimp() in a scratch area where they are contiguous
+ * and then stores the result into impmtx once.  A segment pairs residue s1+n of row i (group 1)
+ * with residue s2+n of row j (group 2) and adds the same amount to cell ( map1[i][s1+n],
+ * map2[j][s2+n] ) for every n, where map[r] is the column of residue r of a row.  When both groups
+ * are rows of one alignment, as in iterative refinement, most pairs are in one column, cell
+ * (k,k).  In column coordinates such a segment is cut into pieces by the gap columns that the two
+ * rows share.  In the residue coordinates of row i it is not:
+ *
+ *   row[r]     holds cell ( map1[i][r], map1[i][r] ) for the residues r of the row i that is being
+ *              walked (the "live" row).  A pair of a segment of row i that is in one column k adds
+ *              to cell (k,k), and k is the column of a residue of row i, so the addition is made in
+ *              row[]: residues s1+n .. of a segment are consecutive cells of row[], and the pairs
+ *              in one column are found by comparing the two residue maps 8 (or 16) at a time.
+ *              row[] is loaded from the buffer of diagonal 0 when row i gets its first list and
+ *              stored back when row i is finished: copies, no arithmetic.
+ *   diagonals  every other pair (k1 != k2) is added, one by one, in a buffer of its diagonal
+ *              k2 - k1, indexed by k1.  Buffers are taken from a per-thread pool on first use, are
+ *              all zero between calls, and remember the range of k1 they received.  Diagonal 0 is
+ *              such a buffer; no pair is added in it directly.
+ *
+ * Why impmtx is the same in every bit.  The loop of fillimp() executes the statement
+ * impmtx[k1][k2] += importance * weight for each pair of residues, in the order (i, j, segment,
+ * n), and the final value of a cell depends only on the sequence of additions made to that cell.
+ *   - Every cell has one place at any time: its diagonal buffer, or row[] for the cells (k,k) of
+ *     the live row, which nothing else reads or writes while that row is live.
+ *   - The segments are walked in the same (i, j, segment) order and a segment adds to a cell at
+ *     most once, so every cell receives the same additions with the same operands in the same
+ *     order.  The addition is FILLIMP_OP: cell = product + cell with product = importance * weight
+ *     rounded once, in a build that does not contract a*b+c; cell = fma( importance, weight, cell )
+ *     where the compiler contracts the original statement (MAFFT_CONTRACT_FMA).
+ *   - The vector code loads and stores whole blocks of 4 cells of row[].  The lanes of a block
+ *     that are not a pair in one column get an operation that returns the cell bit for bit:
+ *     under round-to-nearest x + (-0.0) is x for every x (+0.0, -0.0, infinities and NaNs
+ *     included), and fma( z, w, x ), with z the zero whose product with the finite w is -0.0, is
+ *     that same exact sum.  (The operand is -0.0 and not +0.0 because a cell can be -0.0 with the
+ *     fused multiply-add, from a negative product that underflows, and -0.0 + +0.0 is +0.0.)
+ *     For this, and so that a NaN can only arise in a cell as the result of an operation on
+ *     finite or infinite operands, the importance and the weights must be finite.
+ *   - A slot of row[] whose column is not below lgth2 is not a cell of impmtx.  It gets only
+ *     that operation and stays +0.0.
+ *   - At the end every cell of the scratch whose bits are not those of +0.0 is stored into
+ *     impmtx, which was +0.0 everywhere, and the scratch is zeroed.  A cell that the loop of
+ *     fillimp() wrote and that ended as +0.0 is +0.0 either way.  rowlo/rowhi are widened to
+ *     contain every cell that is stored.
+ *
+ * fillimp_fast() gives up when a segment is out of range (a start below 0, an end before its
+ * start or beyond the residues of its row; the loop of fillimp() walks such segments column by
+ * column), when an importance or a weight is not finite, when a row is longer than the length of
+ * its group, or when memory runs short.  Nothing has been written to impmtx, rowlo or rowhi by
+ * then.  The scratch is zeroed again, fillimp() does the whole call, and the ranges are set to
+ * the whole rows.
+ */
+#define FILLIMP_POOL_BYTES ((size_t)1 << 30)   /* no more scratch than this; beyond it, the original loop */
+typedef struct { double *buf; int d, lo, end; } fillimp_diag;
+typedef struct { double *buf; void *raw; } fillimp_poolbuf;
+typedef struct {
+	int *maps; size_t mapcap;              /* residue -> column, all rows, packed */
+	int **rowmap; int *rownres; int rowcap;
+	double *row; void *rowraw; size_t rowlen;
+	fillimp_poolbuf *pool; int npool;      /* zeroed buffers of diaglen cells */
+	fillimp_diag *touch; int ntouch;       /* the diagonals this call has used; touch[t] owns pool[t] */
+	int cap;                               /* allocated entries of pool and touch */
+	size_t diaglen;
+	int *slot; size_t nslot;               /* diagonal -> index in touch, -1 between calls */
+	fillimp_diag *cur; int curdd;          /* the diagonal of the last addition off the main diagonal */
+	unsigned char lut[256][8]; int lutready;
+} fillimp_scratch;
+static TLS fillimp_scratch fillimp_tls;
+
+static uint64_t fillimp_bits( double x )
+{
+	uint64_t bits;
+	memcpy( &bits, &x, sizeof(bits) );
+	return bits;
+}
+
+/* n doubles on a 32-byte boundary */
+static double *fillimp_doubles( size_t n, int zero, void **raw )
+{
+	size_t bytes;
+	*raw = NULL;
+	if( n > FILLIMP_POOL_BYTES / sizeof(double) ) return NULL;
+	bytes = n * sizeof(double) + 32;
+	*raw = zero ? calloc( 1, bytes ) : malloc( bytes );
+	return *raw ? (double *)( ( (uintptr_t)*raw + 31 ) & ~(uintptr_t)31 ) : NULL;
+}
+
+static void fillimp_pool_free( fillimp_scratch *fs )
+{
+	int t;
+	for( t=0; t<fs->npool; t++ ) free( fs->pool[t].raw );
+	fs->npool = 0;
+}
+
+/* The per-thread scratch of fillimp_fast(); the next call allocates it again. */
+void fillimp_diag_free( void )
+{
+	fillimp_scratch *fs = &fillimp_tls;
+	fillimp_pool_free( fs );
+	free( fs->pool ); free( fs->touch ); free( fs->slot );
+	free( fs->maps ); free( fs->rowmap ); free( fs->rownres ); free( fs->rowraw );
+	memset( fs, 0, sizeof(*fs) );
+}
+
+/* Zero what this call put into the scratch. */
+static void fillimp_scratch_reset( fillimp_scratch *fs )
+{
+	int t;
+	for( t=0; t<fs->ntouch; t++ )
+	{
+		fillimp_diag *g = fs->touch + t;
+		if( g->lo < g->end ) memset( g->buf + g->lo, 0, (size_t)( g->end - g->lo ) * sizeof(double) );
+		fs->slot[g->d] = -1;
+	}
+	fs->ntouch = 0;
+	fs->cur = NULL; fs->curdd = -1;
+}
+
+/* A zeroed buffer for diagonal dd (= k2 - k1 + lgth1 - 1); -1 when there is no memory for it. */
+static int fillimp_newdiag( fillimp_scratch *fs, int dd )
+{
+	int t = fs->ntouch;
+	if( t == fs->cap )
+	{
+		int cap = fs->cap ? fs->cap * 2 : 16;
+		fillimp_poolbuf *pool = realloc( fs->pool, (size_t)cap * sizeof(*pool) );
+		fillimp_diag *touch;
+		if( !pool ) return -1;
+		fs->pool = pool;
+		touch = realloc( fs->touch, (size_t)cap * sizeof(*touch) );
+		if( !touch ) return -1;
+		fs->touch = touch;
+		fs->cap = cap;
+		fs->cur = NULL; fs->curdd = -1;     /* pointed into the old touch[] */
+	}
+	if( t == fs->npool )
+	{
+		if( (size_t)( t + 1 ) > FILLIMP_POOL_BYTES / sizeof(double) / fs->diaglen ) return -1;
+		fs->pool[t].buf = fillimp_doubles( fs->diaglen, 1, &fs->pool[t].raw );
+		if( !fs->pool[t].buf ) return -1;
+		fs->npool++;
+	}
+	fs->touch[t].buf = fs->pool[t].buf;
+	fs->touch[t].d = dd;
+	fs->touch[t].lo = INT_MAX;
+	fs->touch[t].end = 0;
+	fs->slot[dd] = t;
+	fs->ntouch++;
+	return t;
+}
+
+/* map[r] = the column of residue r of a gapped row (0 <= r < the number of residues, which is
+   returned).  A block of bytes at a time: the columns without a gap are taken in order from a
+   mask.  May write up to 7 entries past the last one. */
+static int fillimp_resmap( fillimp_scratch *fs, char *seq, int len, int *map )
+{
+#if defined(MAFFT_AVX2)
+	int n = 0, col = 0, k;
+	if( !fs->lutready )
+	{
+		/* lut[m]: the set bits of m, in ascending order */
+		int m;
+		for( m=0; m<256; m++ ) for( k=0, n=0; k<8; k++ )
+		{
+			fs->lut[m][k] = 0;
+			if( m >> k & 1 ) fs->lut[m][n++] = (unsigned char)k;
+		}
+		fs->lutready = 1;
+		n = 0;
+	}
+	for( ; col+32<=len; col+=32 )
+	{
+		const __m256i v = _mm256_loadu_si256( (const __m256i *)( seq + col ) );
+		unsigned int m = ~(unsigned int)_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, _mm256_set1_epi8( '-' ) ) );
+		if( !m ) continue;
+		for( k=0; k<32; k+=8 )
+		{
+			unsigned int b = m >> k & 0xff;
+			_mm256_storeu_si256( (__m256i *)( map + n ), _mm256_add_epi32( _mm256_set1_epi32( col + k ),
+				_mm256_cvtepu8_epi32( _mm_loadl_epi64( (const __m128i *)fs->lut[b] ) ) ) );
+			n += __builtin_popcount( b );
+		}
+	}
+	for( ; col<len; col++ ) if( seq[col] != '-' ) map[n++] = col;
+	return( n );
+#else
+	int n = 0, col = 0;
+#if defined(MAFFT_BM_BYTES)
+	for( ; col+MAFFT_BM_BYTES<=len; col+=MAFFT_BM_BYTES )
+	{
+		unsigned long long m = ~mafft_bm_eq( (unsigned char *)seq + col, '-' ) & MAFFT_BM_ALL;
+		if( !m ) continue;
+		if( m == MAFFT_BM_ALL ) { int k; for( k=0; k<MAFFT_BM_BYTES; k++ ) map[n+k] = col + k; n += MAFFT_BM_BYTES; }
+		else for( ; m; m &= m - 1 ) map[n++] = col + MAFFT_BM_INDEX( m );
+	}
+#endif
+	for( ; col<len; col++ ) if( seq[col] != '-' ) map[n++] = col;
+	return( n );
+#endif
+}
+
+/* Size the scratch for this call and build the residue maps.  Returns 0 when the call is too
+   large, a row is longer than its group's length, or there is no memory. */
+static int fillimp_prepare( fillimp_scratch *fs, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2 )
+{
+	uint64_t mapneed = (uint64_t)clus1 * lgth1 + (uint64_t)clus2 * lgth2 + 16;
+	size_t need, cursor, ndiag = (size_t)lgth1 + lgth2 - 1;
+	int r, rows = clus1 + clus2;
+
+	if( rows < clus1 || mapneed > FILLIMP_POOL_BYTES / sizeof(int) ) return 0;
+	if( rows > fs->rowcap )
+	{
+		free( fs->rowmap ); free( fs->rownres );
+		fs->rowmap = malloc( (size_t)rows * sizeof(int *) );
+		fs->rownres = malloc( (size_t)rows * sizeof(int) );
+		fs->rowcap = fs->rowmap && fs->rownres ? rows : 0;
+		if( !fs->rowcap ) return 0;
+	}
+	if( mapneed > fs->mapcap )
+	{
+		free( fs->maps );
+		fs->maps = malloc( (size_t)mapneed * sizeof(int) );
+		fs->mapcap = fs->maps ? (size_t)mapneed : 0;
+		if( !fs->maps ) return 0;
+	}
+	need = ( (size_t)lgth1 + 7 ) & ~(size_t)7;          /* whole blocks of 8 */
+	if( need > fs->rowlen )
+	{
+		free( fs->rowraw );
+		fs->row = fillimp_doubles( need + need / 8, 0, &fs->rowraw );
+		fs->rowlen = fs->row ? need + need / 8 : 0;
+		if( !fs->row ) return 0;
+	}
+	if( need > fs->diaglen )
+	{
+		fillimp_pool_free( fs );                         /* buffers of the old length */
+		fs->diaglen = ( need + need / 8 + 64 ) & ~(size_t)3;
+	}
+	if( ndiag > fs->nslot )
+	{
+		int *slot = realloc( fs->slot, ndiag * sizeof(int) );
+		if( !slot ) return 0;
+		for( need=fs->nslot; need<ndiag; need++ ) slot[need] = -1;
+		fs->slot = slot; fs->nslot = ndiag;
+	}
+	fs->cur = NULL; fs->curdd = -1;
+	/* Rows back to back, so that a read a few entries past a row stays inside the buffer. */
+	for( cursor=0; cursor<8; cursor++ ) fs->maps[cursor] = 0;
+	for( r=0; r<rows; r++ )
+	{
+		char *seq = r < clus1 ? seq1[r] : seq2[r-clus1];
+		size_t len = strlen( seq );
+		if( len > (size_t)( r < clus1 ? lgth1 : lgth2 ) ) return 0;
+		fs->rowmap[r] = fs->maps + cursor;
+		fs->rownres[r] = fillimp_resmap( fs, seq, (int)len, fs->maps + cursor );
+		cursor += fs->rownres[r];
+	}
+	for( r=0; r<8; r++ ) fs->maps[cursor+r] = 0;
+	return 1;
+}
+
+/* The addition of the original loop, impmtx[k1][k2] += importance * w, to one cell.  x is the
+   product importance * w, rounded once (the same value for every cell of a segment), in a build
+   that does not contract a*b+c; with MAFFT_CONTRACT_FMA x is the importance and the multiply-add is
+   fused, as the compiler fuses the original statement. */
+#if MAFFT_CONTRACT_FMA
+#define FILLIMP_OP( cell, x, w ) ( (cell) = fma( (x), (w), (cell) ) )
+#else
+#define FILLIMP_OP( cell, x, w ) ( (cell) = (x) + (cell) )
+#endif
+
+/* One addition to a cell off the main diagonal: cell (k1,k2), in the buffer of its diagonal dd.
+   Nonzero when there is no buffer to be had. */
+static inline int fillimp_offdiag( fillimp_scratch *fs, int k1, int dd, double x, double w )
+{
+	fillimp_diag *g = fs->cur;
+	if( dd != fs->curdd )
+	{
+		int t = fs->slot[dd];
+		if( t < 0 && ( t = fillimp_newdiag( fs, dd ) ) < 0 ) return 1;
+		fs->cur = g = fs->touch + t;        /* fillimp_newdiag() may have moved touch[] */
+		fs->curdd = dd;
+	}
+	if( k1 < g->lo ) g->lo = k1;
+	if( k1 >= g->end ) g->end = k1 + 1;
+	FILLIMP_OP( g->buf[k1], x, w );
+	return 0;
+}
+
+#if defined(MAFFT_AVX2_PATHS)
+/* [h]: lanes h..7; [8+t]: lanes 0..t */
+static const int32_t fillimp_lanes[16][8] = {
+	{ -1, -1, -1, -1, -1, -1, -1, -1 }, { 0, -1, -1, -1, -1, -1, -1, -1 },
+	{ 0, 0, -1, -1, -1, -1, -1, -1 }, { 0, 0, 0, -1, -1, -1, -1, -1 },
+	{ 0, 0, 0, 0, -1, -1, -1, -1 }, { 0, 0, 0, 0, 0, -1, -1, -1 },
+	{ 0, 0, 0, 0, 0, 0, -1, -1 }, { 0, 0, 0, 0, 0, 0, 0, -1 },
+	{ -1, 0, 0, 0, 0, 0, 0, 0 }, { -1, -1, 0, 0, 0, 0, 0, 0 },
+	{ -1, -1, -1, 0, 0, 0, 0, 0 }, { -1, -1, -1, -1, 0, 0, 0, 0 },
+	{ -1, -1, -1, -1, -1, 0, 0, 0 }, { -1, -1, -1, -1, -1, -1, 0, 0 },
+	{ -1, -1, -1, -1, -1, -1, -1, 0 }, { -1, -1, -1, -1, -1, -1, -1, -1 } };
+/* FILLIMP_OP for a block of 4 cells: cell = a + cell, or cell = fma( a, vw, cell ) */
+#if MAFFT_CONTRACT_FMA
+#define FILLIMP_VOP( p, a ) _mm256_storeu_pd( (p), _mm256_fmadd_pd( (a), vw, _mm256_loadu_pd( p ) ) )
+#else
+#define FILLIMP_VOP( p, a ) _mm256_storeu_pd( (p), _mm256_add_pd( (a), _mm256_loadu_pd( p ) ) )
+#endif
+/* 8 residues from k on: the lanes whose pair is in one column */
+#define FILLIMP_EQ8( k ) \
+	_mm256_cmpeq_epi32( _mm256_loadu_si256( (const __m256i *)( pa + (k) ) ), \
+	                    _mm256_loadu_si256( (const __m256i *)( pb + (k) ) ) )
+/* The residues blk .. blk+7 of the live row, of which the lanes in valid (bits; lanes is the
+   same as a vector) belong to the segment.  eq: the lanes whose pair is in one column.  Those
+   get the addition in row[]; the other lanes of row[] an operation that leaves the cell as it
+   is; the other pairs of the segment go to their diagonals.  Nonzero: no buffer. */
+#define FILLIMP_BLOCK( blk, eq, valid, lanes ) \
+	{ \
+		__m256i e_ = _mm256_and_si256( (eq), (lanes) ); \
+		unsigned int off_ = (valid) & ~(unsigned int)_mm256_movemask_ps( _mm256_castsi256_ps( e_ ) ); \
+		__m256d lo_ = _mm256_castsi256_pd( _mm256_cvtepi32_epi64( _mm256_castsi256_si128( e_ ) ) ); \
+		__m256d hi_ = _mm256_castsi256_pd( _mm256_cvtepi32_epi64( _mm256_extracti128_si256( e_, 1 ) ) ); \
+		FILLIMP_VOP( row + (blk), _mm256_blendv_pd( vid, vx, lo_ ) ); \
+		FILLIMP_VOP( row + (blk) + 4, _mm256_blendv_pd( vid, vx, hi_ ) ); \
+		for( ; off_; off_ &= off_ - 1 ) \
+		{ \
+			int k_ = (blk) + __builtin_ctz( off_ ); \
+			if( fillimp_offdiag( fs, pa[k_], pb[k_] - pa[k_] + dd0, x, w ) ) return 1; \
+		} \
+	}
+#endif
+
+/* A list node (LocalHom) is its own allocation of 72 bytes: two cache lines.  Fetching the next
+   node while this one is processed, and the list FILLIMP_AHEAD pairs of rows ahead, hides most of
+   the time the walk would otherwise wait for them. */
+#if defined(__GNUC__)
+#define FILLIMP_PREFETCH( p ) \
+	( __builtin_prefetch( (const void *)(p) ), __builtin_prefetch( (const void *)( (uintptr_t)(p) + 64 ) ) )
+#else
+#define FILLIMP_PREFETCH( p ) ( (void)(p) )
+#endif
+#define FILLIMP_AHEAD 2
+
+#if defined(MAFFT_AVX2_PATHS)
+/*
+ * A whole block of 8 residues of the live row (pa[0..7], paired with pb[0..7]) of which no pair
+ * is in one column: nothing is added in row[], so the two operations of FILLIMP_BLOCK that leave
+ * row[] as it is are skipped.  When the 8 pairs also lie on one diagonal, the buffer of that
+ * diagonal is looked up once, and when in addition pa[0..7] are 8 consecutive columns, the 8
+ * cells are consecutive in the buffer and get their additions as two blocks of 4.  Each of the 8
+ * cells receives the one addition that fillimp_offdiag() would make, with the same operands.
+ * Nonzero: no buffer.
+ */
+static inline int fillimp_offdiag8( fillimp_scratch *fs, const int *pa, const int *pb, int dd0, double x, double w,
+                                    __m256d vx, __m256d vw )
+{
+	__m256i vpa = _mm256_loadu_si256( (const __m256i *)pa );
+	__m256i vpb = _mm256_loadu_si256( (const __m256i *)pb );
+	int d = pb[0] - pa[0], q;
+	__m256i same = _mm256_cmpeq_epi32( _mm256_sub_epi32( vpb, vpa ), _mm256_set1_epi32( d ) );
+	if( _mm256_movemask_ps( _mm256_castsi256_ps( same ) ) == 0xff )
+	{
+		int dd = d + dd0;
+		fillimp_diag *g = fs->cur;
+		if( dd != fs->curdd )
+		{
+			int t = fs->slot[dd];
+			if( t < 0 && ( t = fillimp_newdiag( fs, dd ) ) < 0 ) return 1;
+			fs->cur = g = fs->touch + t;
+			fs->curdd = dd;
+		}
+		/* pa[] increases strictly: columns pa[0] .. pa[7] of group 1 */
+		if( pa[0] < g->lo ) g->lo = pa[0];
+		if( pa[7] >= g->end ) g->end = pa[7] + 1;
+		if( pa[7] - pa[0] == 7 )
+		{
+			double *dst = g->buf + pa[0];
+			FILLIMP_VOP( dst, vx );
+			FILLIMP_VOP( dst + 4, vx );
+		}
+		else
+		{
+			double *buf = g->buf;
+			for( q=0; q<8; q++ )
+			{
+				int k1 = pa[q];
+				FILLIMP_OP( buf[k1], x, w );
+			}
+		}
+		return 0;
+	}
+	for( q=0; q<8; q++ )
+		if( fillimp_offdiag( fs, pa[q], pb[q] - pa[q] + dd0, x, w ) ) return 1;
+	return 0;
+}
+#endif
+
+/*
+ * The segments of one pair of rows: row i (live; map p1, n1 residues) and row j (map p2, n2
+ * residues).  Returns 0, or nonzero when a segment is out of range, an importance or a weight is
+ * not finite, or there is no memory for a diagonal buffer; row[] and the diagonal buffers then
+ * hold a part of the list and the caller abandons the call.
+ */
+static int fillimp_list( fillimp_scratch *fs, const LocalHom *h, const int *p1, const int *p2, int n1, int n2, int swap,
+                         double effij, double effij_kozo, double *row, int dd0 )
+{
+	if( !isfinite( effij ) || !isfinite( effij_kozo ) ) return 1;
+	do
+	{
+		int a, b, e1, s2, e2;
+		const int *pa = p1, *pb;
+		double segimp = h->importance, w = ( h->korh == 'k' ) ? effij_kozo : effij, x;
+		FILLIMP_PREFETCH( h->next );
+		if( swap ) { a = h->start2; e1 = h->end2; s2 = h->start1; e2 = h->end1; }
+		else       { a = h->start1; e1 = h->end1; s2 = h->start2; e2 = h->end2; }
+		/* 0 <= start <= end < residues, for both rows */
+		if( (unsigned int)e1 >= (unsigned int)n1 || (unsigned int)e2 >= (unsigned int)n2 ) return 1;
+		if( (unsigned int)a > (unsigned int)e1 || (unsigned int)s2 > (unsigned int)e2 ) return 1;
+		if( !isfinite( segimp ) ) return 1;
+		b = a + MIN( e1 - a, e2 - s2 ) + 1;     /* residues a .. b-1 of row i */
+		pb = p2 + ( s2 - a );                    /* pb[r]: the column of the residue of row j paired with r */
+#if MAFFT_CONTRACT_FMA
+		x = segimp;
+#else
+		x = segimp * w;
+#endif
+#if defined(MAFFT_AVX2_PATHS)
+		{
+			/* Blocks of 8 residues at multiples of 8 in row[], so that a load reads what earlier
+			   stores to the same blocks of 4 cells wrote.  vid: the operand that leaves a cell as
+			   it is, -0.0 as an addend, or the zero whose product with w is -0.0. */
+			const __m256d vx = _mm256_set1_pd( x ), vw = _mm256_set1_pd( w );   /* vw: for MAFFT_CONTRACT_FMA */
+#if MAFFT_CONTRACT_FMA
+			const __m256d vid = _mm256_set1_pd( signbit( w ) ? 0.0 : -0.0 );
+#else
+			const __m256d vid = _mm256_set1_pd( -0.0 );
+#endif
+			int blk = a & ~7, last = ( b - 1 ) & ~7;
+			unsigned int head = 0xffu << ( a & 7 ) & 0xffu, tail = 0xffu >> ( 7 - ( ( b - 1 ) & 7 ) );
+			__m256i hlanes = _mm256_loadu_si256( (const __m256i *)fillimp_lanes[a&7] );
+			__m256i tlanes = _mm256_loadu_si256( (const __m256i *)fillimp_lanes[8+((b-1)&7)] );
+			if( blk == last )
+			{
+				FILLIMP_BLOCK( blk, FILLIMP_EQ8( blk ), head & tail, _mm256_and_si256( hlanes, tlanes ) )
+				continue;
+			}
+			FILLIMP_BLOCK( blk, FILLIMP_EQ8( blk ), head, hlanes )
+			for( blk+=8; blk<last; blk+=8 )
+			{
+				__m256i eq;
+				int eqm;
+				/* two blocks at a time while all 16 pairs are in one column */
+				for( ; blk+8<last; blk+=16 )
+				{
+					eq = _mm256_and_si256( FILLIMP_EQ8( blk ), FILLIMP_EQ8( blk + 8 ) );
+					if( _mm256_movemask_ps( _mm256_castsi256_ps( eq ) ) != 0xff ) break;
+					FILLIMP_VOP( row + blk, vx );
+					FILLIMP_VOP( row + blk + 4, vx );
+					FILLIMP_VOP( row + blk + 8, vx );
+					FILLIMP_VOP( row + blk + 12, vx );
+				}
+				if( blk >= last ) break;
+				eq = FILLIMP_EQ8( blk );
+				eqm = _mm256_movemask_ps( _mm256_castsi256_ps( eq ) );
+				if( eqm == 0xff )
+				{
+					FILLIMP_VOP( row + blk, vx );
+					FILLIMP_VOP( row + blk + 4, vx );
+				}
+				else if( eqm == 0 )
+				{
+					if( fillimp_offdiag8( fs, pa + blk, pb + blk, dd0, x, w, vx, vw ) ) return 1;
+				}
+				else
+				{
+					FILLIMP_BLOCK( blk, eq, 0xffu, _mm256_set1_epi32( -1 ) )
+				}
+			}
+			FILLIMP_BLOCK( last, FILLIMP_EQ8( last ), tail, tlanes )
+		}
+#else
+		for( ; a<b; a++ )
+		{
+			if( pa[a] == pb[a] ) FILLIMP_OP( row[a], x, w );
+			else if( fillimp_offdiag( fs, pa[a], pb[a] - pa[a] + dd0, x, w ) ) return 1;
+		}
+#endif
+	} while( ( h = h->next ) );
+	return 0;
+}
+
+/* The fast path of fillimp_track() (see the comment above).  Returns 1 when impmtx, rowlo and
+   rowhi are done, or 0 with none of them written. */
+static int fillimp_fast( double **impmtx, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2,
+                         double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom,
+                         char *swaplist, int *orinum1, int *orinum2, int *rowlo, int *rowhi )
+{
+	fillimp_scratch *fs = &fillimp_tls;
+	int i, j, t, dd0 = lgth1 - 1;
+	double effijx = 1.0 * fastathreshold;
+	double *row;
+
+	if( lgth1 < 1 || lgth2 < 1 || clus1 < 1 || clus2 < 1 ) return 0;
+	if( !fillimp_prepare( fs, clus1, clus2, lgth1, lgth2, seq1, seq2 ) ) return 0;
+	row = fs->row;
+
+	for( i=0; i<clus1; i++ )
+	{
+		const int *p1 = fs->rowmap[i];
+		int n1 = fs->rownres[i], live = 0, r;
+		for( j=0; j<clus2; j++ )
+		{
+			const LocalHom *h = localhom[i][j];
+			int swap;
+			if( j + FILLIMP_AHEAD < clus2 ) FILLIMP_PREFETCH( localhom[i][j+FILLIMP_AHEAD] );
+			if( !h ) continue;
+			if( !live )
+			{
+				/* row i becomes live: its cells (k,k) move from diagonal 0 to row[] */
+				const double *diag;
+				if( ( t = fs->slot[dd0] ) < 0 && ( t = fillimp_newdiag( fs, dd0 ) ) < 0 ) goto abandon;
+				diag = fs->touch[t].buf;
+				for( r=0; r<n1; r++ ) row[r] = diag[p1[r]];
+				for( ; r&7; r++ ) row[r] = 0.0;   /* the rest of the last block: computed, never stored back */
+				live = 1;
+			}
+			swap = swaplist ? swaplist[i] != 0 : ( orinum1 && orinum2 && orinum1[i] > orinum2[j] );
+			if( fillimp_list( fs, h, p1, fs->rowmap[clus1+j], n1, fs->rownres[clus1+j], swap,
+			                  eff1[i] * eff2[j] * effijx, eff1_kozo[i] * eff2_kozo[j] * effijx, row, dd0 ) )
+				goto abandon;
+		}
+		if( live )
+		{
+			/* row i is finished: its cells go back to diagonal 0 */
+			fillimp_diag *g = fs->touch + fs->slot[dd0];
+			for( r=0; r<n1; r++ ) g->buf[p1[r]] = row[r];
+			if( n1 > 0 )
+			{
+				if( p1[0] < g->lo ) g->lo = p1[0];
+				if( p1[n1-1] + 1 > g->end ) g->end = p1[n1-1] + 1;
+			}
+		}
+	}
+
+	for( t=0; t<fs->ntouch; t++ )
+	{
+		fillimp_diag *g = fs->touch + t;
+		int d = g->d - dd0, r;
+		for( r=g->lo; r<g->end; r++ )
+		{
+			int c = r + d;
+			if( !fillimp_bits( g->buf[r] ) ) continue;
+			/* keeps the store in bounds if the caller runs with a rounding mode other than to-nearest */
+			if( (unsigned int)c >= (unsigned int)lgth2 ) continue;
+			impmtx[r][c] = g->buf[r];
+			if( c < rowlo[r] ) rowlo[r] = c;
+			if( c > rowhi[r] ) rowhi[r] = c;
+		}
+	}
+	fillimp_scratch_reset( fs );
+	return 1;
+
+abandon:
+	fillimp_scratch_reset( fs );
+	return 0;
+}
+
+/*
+ * For MAFFT_SELFCHECK, after fillimp_fast(): the original fillimp() fills a second matrix; every
+ * cell must have the same bits, every row's range must be the extent of its cells that are not
+ * +0.0 (rowlo/rowhi are passed in empty), and the scratch must be all zero again.
+ */
+static void fillimp_check( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1,
+                           char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo,
+                           LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2,
+                           int *rowlo, int *rowhi )
+{
+	fillimp_scratch *fs = &fillimp_tls;
+	int i, j, lo, hi;
+	size_t k;
+	double **ref = malloc( (size_t)lgth1 * sizeof(*ref) );
+	double *data = malloc( (size_t)lgth1 * lgth2 * sizeof(*data) );
+	if( !ref || !data ) ErrorExit( "Cannot allocate check buffer." );
+	for( i=0; i<lgth1; i++ ) ref[i] = data + (size_t)i * lgth2;
+	fillimp( ref, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo, localhom, swaplist,
+	         forscore, orinum1, orinum2 );
+	for( i=0; i<lgth1; i++ )
+	{
+		lo = lgth2;
+		hi = -1;
+		for( j=0; j<lgth2; j++ )
+		{
+			uint64_t bits = fillimp_bits( impmtx[i][j] ), old = fillimp_bits( ref[i][j] );
+			if( bits != old )
+				SELFCHECK_FAIL( "[%d][%d] original=%016llx new=%016llx", i, j,
+				                (unsigned long long)old, (unsigned long long)bits );
+			if( bits )
+			{
+				if( j < lo ) lo = j;
+				hi = j;
+			}
+		}
+		if( lo <= hi ? ( rowlo[i] != lo || rowhi[i] != hi ) : ( rowlo[i] <= rowhi[i] ) )
+			SELFCHECK_FAIL( "row %d: range [%d,%d], cells that are not +0.0 [%d,%d]", i, rowlo[i], rowhi[i], lo, hi );
+	}
+	if( fs->ntouch ) SELFCHECK_FAIL( "%d diagonals left in use", fs->ntouch );
+	for( i=0; i<fs->npool; i++ ) for( k=0; k<fs->diaglen; k++ )
+		if( fillimp_bits( fs->pool[i].buf[k] ) ) SELFCHECK_FAIL( "scratch buffer %d not zero at %zu", i, k );
+	for( k=0; k<fs->nslot; k++ )
+		if( fs->slot[k] != -1 ) SELFCHECK_FAIL( "diagonal %zu left marked", k );
+	free( data );
+	free( ref );
+}
+
+/*
+ * fillimp() for a caller that keeps impmtx zero between calls (see the comment above): impmtx
+ * must be +0.0 everywhere on entry, and on return [rowlo[i], rowhi[i]] contains every cell of row
+ * i that is not +0.0 (the ranges are only widened, so the caller passes them empty).  With
+ * rowlo == NULL this is fillimp().
+ */
+void fillimp_track( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1,
+                    char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo,
+                    LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2,
+                    int *rowlo, int *rowhi )
+{
+	int i;
+
+	if( rowlo && fillimp_fast( impmtx, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo,
+	                           localhom, swaplist, orinum1, orinum2, rowlo, rowhi ) )
+	{
+		if( MAFFT_SELFCHECK )
+			fillimp_check( impmtx, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo,
+			               localhom, swaplist, forscore, orinum1, orinum2, rowlo, rowhi );
+		return;
+	}
+	/* the original loop; it may have written anywhere in the lgth1 x lgth2 cells */
+	fillimp( impmtx, imp, clus1, clus2, lgth1, lgth2, seq1, seq2, eff1, eff2, eff1_kozo, eff2_kozo,
+	         localhom, swaplist, forscore, orinum1, orinum2 );
+	if( rowlo )
+	{
+		for( i=0; i<lgth1; i++ )
+		{
+			rowlo[i] = 0;
+			rowhi[i] = lgth2 - 1;
+		}
+	}
+}
+
 static void readlocalhomtable2_single_bin_noseek( FILE *fp, LocalHom *localhomtable ) // pos ha tsukawanai
 {
 	double opt;
@@ -18111,4 +18769,161 @@ void fillimp_file( double **impmtx, double *imp, int clus1, int clus2, int lgth1
 		exit( 1 );
 	}
 #endif
+}
+
+
+#if defined(MAFFT_AVX512)
+/* The test "if( cpmx[l][j] )" that the match_calc functions make for every letter l of column j,
+   for 8 columns at a time: bit l of mask[j] is set when cpmx[l][j] != 0 (NaN included, -0.0
+   not, as in C).  nalph <= 32. */
+void cpmx_colmask( double **cpmx, int nalph, int lgth, unsigned int *mask )
+{
+	int j = 0, l;
+	const __m512d zero = _mm512_setzero_pd();
+	for( ; j+8<=lgth; j+=8 )
+	{
+		__m256i acc = _mm256_setzero_si256();
+		for( l=0; l<nalph; l++ )
+			acc = _mm256_mask_or_epi32( acc, _mm512_cmp_pd_mask( _mm512_loadu_pd( cpmx[l] + j ), zero, _CMP_NEQ_UQ ),
+			                            acc, _mm256_set1_epi32( (int)( 1u << l ) ) );
+		_mm256_storeu_si256( (__m256i *)( mask + j ), acc );
+	}
+	for( ; j<lgth; j++ )
+	{
+		unsigned int m = 0;
+		for( l=0; l<nalph; l++ ) if( cpmx[l][j] ) m |= 1u << l;
+		mask[j] = m;
+	}
+}
+#endif
+
+/*
+ * The vector of profile scores that every match_calc function builds first:  for each l,
+ * scarr[l] = 0.0 and then scarr[l] += mtx[j][l] * cpmx1[j][i1] for j = 0 .. nalphabets-1.
+ * Only the letters present in column i1 contribute: s + (+-0) == s for every value the sum can
+ * hold (it starts at +0 and a sum is never -0 under round-to-nearest; with a fused multiply-add
+ * this assumes that no product underflows to zero), so the terms with cpmx1[j][i1] == 0 are
+ * skipped exactly; with a fused multiply-add, the a*0 of a skipped term is an exact +-0 too.
+ * The rest are added in the same ascending j, for several l at a time, each element rounded
+ * like MULADD: product and sum separately in a build that does not contract a*b+c, fused where
+ * the compiler turns the original statement into fma( mtx[j][l], cpmx1[j][i1], scarr[l] )
+ * (MAFFT_CONTRACT_FMA).  The result has the bits of the original loop in either case.
+ *
+ * active_mask is 0, or a set of letters (bit j, nalphabets <= 32) outside of which cpmx1[j][]
+ * is zero in every column; only those letters are then tested.
+ */
+void scarr_fill_masked( double *scarr, double **mtx, double **cpmx1, int i1, uint32_t active_mask )
+{
+	static TLS int *nzj_tls = NULL, nzalloc = 0;
+	static TLS double *nzc_tls = NULL;
+	int nzj_loc[32], *nzj;
+	double nzc_loc[32], *nzc;
+	int j, k, l = 0, nz = 0;
+	if( nalphabets <= 32 )
+	{
+		nzj = nzj_loc;
+		nzc = nzc_loc;
+	}
+	else
+	{
+		if( nzalloc < nalphabets )
+		{
+			free( nzj_tls );
+			free( nzc_tls );
+			nzalloc = nalphabets;
+			nzj_tls = malloc( sizeof( int ) * nzalloc );
+			nzc_tls = malloc( sizeof( double ) * nzalloc );
+			if( !nzj_tls || !nzc_tls ) ErrorExit( "Cannot allocate the profile score buffers." );
+		}
+		nzj = nzj_tls;
+		nzc = nzc_tls;
+	}
+	if( active_mask && nalphabets <= 32 )
+	{
+		uint32_t m;
+		for( m = active_mask; m; m &= m - 1 )
+		{
+			j = __builtin_ctz( m );
+			if( cpmx1[j][i1] != 0.0 )
+			{
+				nzj[nz] = j;
+				nzc[nz] = cpmx1[j][i1];
+				nz++;
+			}
+		}
+	}
+	else
+	{
+		for( j=0; j<nalphabets; j++ )
+		{
+			if( cpmx1[j][i1] != 0.0 )
+			{
+				nzj[nz] = j;
+				nzc[nz] = cpmx1[j][i1];
+				nz++;
+			}
+		}
+	}
+#if defined(MAFFT_AVX512)
+	for( ; l+8<=nalphabets; l+=8 )
+	{
+		__m512d s = _mm512_setzero_pd();
+		for( k=0; k<nz; k++ ) s = VMULADD( _mm512_loadu_pd( mtx[nzj[k]] + l ), _mm512_set1_pd( nzc[k] ), s );
+		_mm512_storeu_pd( scarr + l, s );
+	}
+#endif
+#if defined(MAFFT_AVX2_PATHS)
+	for( ; l+4<=nalphabets; l+=4 )
+	{
+		__m256d s = _mm256_setzero_pd();
+		for( k=0; k<nz; k++ ) s = VMULADD4( _mm256_loadu_pd( mtx[nzj[k]] + l ), _mm256_set1_pd( nzc[k] ), s );
+		_mm256_storeu_pd( scarr + l, s );
+	}
+#elif defined(MAFFT_A64)
+	for( ; l+2<=nalphabets; l+=2 )
+	{
+		float64x2_t s = vdupq_n_f64( 0.0 );
+		for( k=0; k<nz; k++ ) s = NMULADD( vld1q_f64( mtx[nzj[k]] + l ), vdupq_n_f64( nzc[k] ), s );
+		vst1q_f64( scarr + l, s );
+	}
+#endif
+	for( ; l<nalphabets; l++ )
+	{
+		double s = 0.0;
+		for( k=0; k<nz; k++ ) s = MULADD( mtx[nzj[k]][l], nzc[k], s );
+		scarr[l] = s;
+	}
+}
+
+/* scarr_fill_masked() that tests every letter */
+void scarr_fill( double *scarr, double **mtx, double **cpmx1, int i1 )
+{
+	scarr_fill_masked( scarr, mtx, cpmx1, i1, 0u );
+}
+
+/* the profiles left by this thread's last alignableReagion(); see mltaln.h */
+TLS mafft_ar_profile_cache mafft_ar_cache;
+
+/*
+ * The profile row that counts gaps, amino_n['-'], if no other character is mapped to it; else -1.
+ * When it is >= 0, row gb of a profile made by cpmx_calc_new() holds for every column the weights
+ * of the sequences that have a gap there, added in sequence order starting from 0.0.  gapcountf()
+ * makes exactly these additions, so 1.0 - cpmx[gb][i] equals 1.0 - (its result) in every bit.
+ * The answer depends only on amino_n[] and is kept until constants() changes the tables.
+ */
+int mafft_gap_bin_unique( void )
+{
+	static TLS int cached_gen = -1, cached_bin = -1;
+	int gb, c, ok;
+	if( cached_gen == constants_generation ) return( cached_bin );
+	gb = amino_n['-'];
+	ok = ( gb >= 0 && gb < nalphabets );
+	if( ok )
+	{
+		for( c=0; c<0x100; c++ )
+			if( c != '-' && amino_n[c] == gb ) { ok = 0; break; }
+	}
+	cached_bin = ok ? gb : -1;
+	cached_gen = constants_generation;
+	return( cached_bin );
 }

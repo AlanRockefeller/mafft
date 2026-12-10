@@ -274,14 +274,7 @@ static void match_calc_add( double **scoreingmtx, double *match, double **cpmx1,
 	}
 
 	{
-		for( l=0; l<nalphabets; l++ )
-		{
-			scarr[l] = 0.0;
-			for( j=0; j<nalphabets; j++ )
-//				scarr[l] += n_dis[j][l] * cpmx1[j][i1];
-//				scarr[l] += n_dis_consweight_multi[j][l] * cpmx1[j][i1];
-				scarr[l] += scoreingmtx[j][l] * cpmx1[j][i1];
-		}
+		scarr_fill( scarr, scoreingmtx, cpmx1, i1 );
 		matchpt = match;
 		cpmxpdnptpt = cpmxpdn;
 		cpmxpdptpt = cpmxpd;
@@ -373,14 +366,7 @@ static void match_calc( double **n_dynamicmtx, double *match, double **cpmx1, do
 	}
 
 	{
-		for( l=0; l<nalphabets; l++ )
-		{
-			scarr[l] = 0.0;
-			for( j=0; j<nalphabets; j++ )
-//				scarr[l] += n_dis[j][l] * cpmx1[j][i1];
-//				scarr[l] += n_dis_consweight_multi[j][l] * cpmx1[j][i1];
-				scarr[l] += n_dynamicmtx[j][l] * cpmx1[j][i1];
-		}
+		scarr_fill( scarr, n_dynamicmtx, cpmx1, i1 );
 		matchpt = match;
 		cpmxpdnptpt = cpmxpdn;
 		cpmxpdptpt = cpmxpd;

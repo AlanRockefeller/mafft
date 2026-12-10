@@ -15,6 +15,8 @@ double **AllocateFloatHalfMtx( int );
 double **AllocateFloatMtx( int, int );
 void FreeFloatHalfMtx( double **, int );
 void FreeFloatMtx( double ** );
+double **AllocateFloatMtxBlock( int );
+void FreeFloatMtxBlock( double ** );
 
 double **AlocateFloatTri( int );
 void FreeFloatTri( double ** );

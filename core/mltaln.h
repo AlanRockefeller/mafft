@@ -56,6 +56,42 @@
 #define VERSION "7.526"
 #define SHOWVERSION reporterr( "%s (%s) Version " VERSION "\nalg=%c, model=%s, amax=%3.1f\n%d thread(s)\n\n", progName( argv[0] ), (dorp=='d')?"nuc":((nblosum==-2)?"text":"aa"), alg, modelname, specificityconsideration, nthread )
 
+#if defined(MAFFT_AVX512)
+/* bit l of mask[j] = ( cpmx[l][j] != 0 ) for l < nalph <= 32 (mltaln9.c) */
+extern void cpmx_colmask( double **cpmx, int nalph, int lgth, unsigned int *mask );
+#endif
+
+/* scarr[l] = sum over j of mtx[j][l] * cpmx1[j][i1], added in ascending j from +0, rounded like
+   MULADD (see mltaln9.c) */
+extern void scarr_fill( double *scarr, double **mtx, double **cpmx1, int i1 );
+extern void scarr_fill_masked( double *scarr, double **mtx, double **cpmx1, int i1, uint32_t active_mask );
+
+/*
+ * The column profiles that alignableReagion() builds for its two groups, kept so that
+ * partA__align() can copy the profiles of a segment of those groups from them instead of counting
+ * the same sequences again.  cp1 and cp2 hold nu rows of len columns each; row k is the profile
+ * row of letter ub[k].  alignableReagion() clears `valid' on entry and sets it when the profiles
+ * are complete; Falign_localhom() sets `armed' only around its partA__align() calls, which
+ * align segments of exactly those two groups with the weights eff1, eff2.
+ */
+typedef struct {
+	int armed;
+	int valid;
+	int len;
+	int nu;
+	int clus1;
+	int clus2;
+	int nalph;
+	int generation;
+	int ub[26];
+	double *cp1;
+	double *cp2;
+	double *eff1;
+	double *eff2;
+} mafft_ar_profile_cache;
+/* the profile row that counts gaps, if no other character shares it, else -1 (mltaln9.c) */
+extern int mafft_gap_bin_unique( void );
+
 #define FFT_THRESHOLD  80
 #define FFT_WINSIZE_P   20
 #define FFT_WINSIZE_D   100
@@ -370,6 +406,7 @@ typedef struct _gappos
 extern TLS int commonAlloc1;
 extern TLS int commonAlloc2;
 extern TLS int **commonIP;
+extern TLS mafft_ar_profile_cache mafft_ar_cache;
 extern TLS int **commonJP;
 extern int nthread;
 extern int nthreadreadlh;

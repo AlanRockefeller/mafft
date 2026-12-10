@@ -81,6 +81,8 @@ extern void mdfymtx( char **pair, int s1, double **partialmtx, double **mtx );
 extern double score_calc( char **seq, int s );
 extern void cpmx_calc( char **seq, double **cpmx, double *eff, int lgth, int clus );
 extern void cpmx_calc_new( char **seq, double **cpmx, double *eff, int lgth, int clus );
+extern uint32_t cpmx_calc_new_mask( char **seq, double **cpmx, double *eff, int lgth, int clus );
+extern uint32_t cpmx_active_mask( double **cpmx, int lgth );
 extern void cpmx_calc_add( char **seq, double **cpmx, double *eff, int lgth, int clus );
 extern void MScpmx_calc_new( char **seq, double **cpmx, double *eff, int lgth, int clus );
 extern void mseqcat( char **seq1, char **seq2, double **eff, double *effarr1, double *effarr2, char name1[M][B], char name2[M][B], int clus1, int clus2 );
@@ -416,6 +418,8 @@ extern void compacttreegivendist( int njob, double *mindists, int *neighbors, in
 extern double distcompact( int len1, int len2, int *table1, int *point2, int ss1, int ss2 );
 extern double distcompact_msa( char *seq1, char *seq2, int *skiptable1, int *skiptable2, int ss1, int ss2 );
 extern void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2 );
+extern void fillimp_diag_free( void );
+extern void fillimp_track( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2, int *rowlo, int *rowhi );
 extern void fillimp_file( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2, int *uselh, int *seedinlh1, int *seedinlh2, int nodeid, int nfiles );
 extern int pairlocalalign( int ngui, int lgui, char **namegui, char **seqgui, double **distancemtx, LocalHom **localhomtable, int argc, char **argv, double **expdist );
 extern char creverse( char f );
