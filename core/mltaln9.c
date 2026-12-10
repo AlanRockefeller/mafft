@@ -1,4 +1,7 @@
 #include "mltaln.h"
+#if defined(MAFFT_A64) && !defined(__APPLE__)
+#define IGS_NEON 1 /* arm64 other than macOS: the NEON code of intergroup_score_fast() (macOS has Accelerate) */
+#endif
 
 #define DEBUG 0
 #define CANONICALTREEFORMAT 1
@@ -401,6 +404,1428 @@ void intergroup_score_multimtx( int **whichmtx, double ***scoringmatrices, char 
 #endif
 //	return( score );
 }
+/*
+ * intergroup_score_fast(): the value of intergroup_score() without its loop over the columns of
+ * every pair of rows.
+ *
+ * With D = amino_dis_consweight_multi, the loop in intergroup_score() gives a pair of rows the
+ * score ("tmpscore")
+ *     the sum of D[a][b] over the columns where neither row has a gap
+ *   + for each gap stretch [s,e] of row 1 (maximal run of '-'), with c the first column of the
+ *     stretch where row 2 has a residue b (no term if there is none):
+ *     penalty + D['-'][b] * ( 2 + e - c )
+ *   + the same for the gap stretches of row 2, with D[a]['-'],
+ * and adds tmpscore * eff1[i] * eff2[j] to *value, pair after pair.
+ *
+ * The functions below compute tmpscore from this formula.  They are used only when every entry
+ * of D is an integer (which the built-in matrices are; checked once per matrix), so that every
+ * term and every partial sum of a tmpscore is an integer that a double holds exactly: tmpscore
+ * then has the same value in whatever order its terms are added.  The pair scores are then
+ * multiplied by the weights and added to *value in the original order of the pairs (igs_accumulate),
+ * which gives the same *value in every bit.  If the matrix is not integral, or a row is not len
+ * 7-bit characters followed by NUL, nothing is done and intergroup_score() runs its loop.
+ *
+ * Which code computes the pair scores:
+ *   igsx_pairscores_dna(), igsx_pairscores()   bit masks and population counts, where the
+ *                                              processor has a population count instruction
+ *   igs_pairscores()                           gap stretches from igs_prep(), column sums from a
+ *                                              table of D, elsewhere and when the rows have too
+ *                                              many letters for masks
+ *   igs_colsums()                              the column sums of two large groups as one matrix
+ *                                              product (macOS, Accelerate)
+ *   igs_prep_neon(), igs_colsums_neon()        NEON versions (Linux on arm64)
+ */
+typedef struct { int s, e; } igs_run;
+
+#ifdef __APPLE__
+/* Accelerate's cblas_dgemm (runs on the AMX matrix units on Apple silicon).  Declared by hand:
+   Accelerate.h clashes with the single-letter macros in mltaln.h (M, N, B, ...). */
+enum { IGS_CblasRowMajor = 101, IGS_CblasNoTrans = 111, IGS_CblasTrans = 112 };
+extern void cblas_dgemm( int, int, int, int, int, int, double, const double *, int, const double *, int, double, double *, int );
+extern void cblas_sgemm( int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int );
+#endif
+/*
+ * colsum[i*clus2+j] = sum_k dz[seq1[i][k]][seq2[j][k]] for all pairs at once, as a matrix product
+ *   X (clus1 x K) * Y^T (K x clus2),  K = (#common letters) * len,
+ *   X[i][(a,k)] = [seq1[i][k] == a],  Y[j][(a,k)] = dz[a][seq2[j][k]],
+ * plus a sparse correction for the rare letters of seq1 (N, IUPAC codes, ...).
+ * Every entry and partial sum is an integer, and the product is done in fp32 only when all
+ * partial sums stay below 2^24 (fp64 otherwise, below 2^53), so the result is exact whatever
+ * order the BLAS sums in.  Returns NULL when not worthwhile or not available.
+ */
+static double *igs_colsums( char **seq1, char **seq2, int clus1, int clus2, int len, double *dz )
+{
+#ifdef __APPLE__
+	int i, j, k, a, na = 0, nrare = 0;
+	int letter[0x80], idx[0x80];
+	long count[0x80];
+	double maxabs = 0.0, *gc;
+	size_t K;
+	int single;
+
+	if( (double)clus1 * clus2 * len < 2.0e5 || clus2 < 2 ) return( NULL );
+	memset( count, 0, sizeof( count ) );
+	for( i=0; i<clus1; i++ ) for( k=0; k<len; k++ ) count[(unsigned char)seq1[i][k]]++;
+	count['-'] = 0;
+	for( a=0; a<0x80; a++ ) idx[a] = -1;
+	for( a=0; a<0x80; a++ ) if( count[a] )
+	{
+		if( count[a] * 64 >= (long)clus1 * len / 16 || count[a] > 4096 ) { idx[a] = na; letter[na++] = a; }
+		else { idx[a] = -2; nrare += count[a]; }
+	}
+	if( na == 0 || na > 32 ) return( NULL );
+	for( a=0; a<0x80; a++ ) if( count[a] ) for( k=0; k<0x80; k++ ) if( fabs( dz[a*0x100+k] ) > maxabs ) maxabs = fabs( dz[a*0x100+k] );
+	if( maxabs * len > 4.0e15 ) return( NULL );
+	single = ( maxabs * len < 8.0e6 );
+
+	K = (size_t)na * len;
+	gc = malloc( (size_t)clus1 * clus2 * sizeof( double ) );
+	if( !gc ) return( NULL );
+	if( single )
+	{
+		float *gx = calloc( (size_t)clus1 * K, sizeof( float ) );
+		float *gy = malloc( (size_t)clus2 * K * sizeof( float ) );
+		float *gcf = malloc( (size_t)clus1 * clus2 * sizeof( float ) );
+		if( !gx || !gy || !gcf ) { free( gx ); free( gy ); free( gcf ); free( gc ); return( NULL ); }
+		for( i=0; i<clus1; i++ )
+		{
+			float *x = gx + (size_t)i * K;
+			for( k=0; k<len; k++ ) { a = idx[(unsigned char)seq1[i][k]]; if( a >= 0 ) x[(size_t)a*len+k] = 1.0f; }
+		}
+		for( j=0; j<clus2; j++ )
+		{
+			float *y = gy + (size_t)j * K;
+			unsigned char *s = (unsigned char *)seq2[j];
+			for( a=0; a<na; a++ )
+			{
+				double *row = dz + letter[a]*0x100; float *ya = y + (size_t)a*len;
+				for( k=0; k<len; k++ ) ya[k] = (float)row[s[k]];
+			}
+		}
+		cblas_sgemm( IGS_CblasRowMajor, IGS_CblasNoTrans, IGS_CblasTrans, clus1, clus2, (int)K, 1.0f, gx, (int)K, gy, (int)K, 0.0f, gcf, clus2 );
+		for( i=0; i<clus1*clus2; i++ ) gc[i] = (double)gcf[i];
+		free( gx ); free( gy ); free( gcf );
+	}
+	else
+	{
+		double *gx = calloc( (size_t)clus1 * K, sizeof( double ) );
+		double *gy = malloc( (size_t)clus2 * K * sizeof( double ) );
+		if( !gx || !gy ) { free( gx ); free( gy ); free( gc ); return( NULL ); }
+		for( i=0; i<clus1; i++ )
+		{
+			double *x = gx + (size_t)i * K;
+			for( k=0; k<len; k++ ) { a = idx[(unsigned char)seq1[i][k]]; if( a >= 0 ) x[(size_t)a*len+k] = 1.0; }
+		}
+		for( j=0; j<clus2; j++ )
+		{
+			double *y = gy + (size_t)j * K;
+			unsigned char *s = (unsigned char *)seq2[j];
+			for( a=0; a<na; a++ )
+			{
+				double *row = dz + letter[a]*0x100, *ya = y + (size_t)a*len;
+				for( k=0; k<len; k++ ) ya[k] = row[s[k]];
+			}
+		}
+		cblas_dgemm( IGS_CblasRowMajor, IGS_CblasNoTrans, IGS_CblasTrans, clus1, clus2, (int)K, 1.0, gx, (int)K, gy, (int)K, 0.0, gc, clus2 );
+		free( gx ); free( gy );
+	}
+	/* rare letters of seq1: add their columns directly (integers, exact in any order) */
+	if( nrare )
+	{
+		for( i=0; i<clus1; i++ ) for( k=0; k<len; k++ )
+		{
+			unsigned char c = (unsigned char)seq1[i][k];
+			if( idx[c] == -2 )
+			{
+				double *row = dz + c*0x100, *gci = gc + (size_t)i * clus2;
+				for( j=0; j<clus2; j++ ) gci[j] += row[(unsigned char)seq2[j][k]];
+			}
+		}
+	}
+	return( gc );
+#else
+	return( NULL );
+#endif
+}
+
+#ifdef IGS_NEON
+/*
+ * igs_prep() below, 16 columns at a time where they are all gaps or all residues (the rows of
+ * an alignment under refinement are mostly long runs of either), the per-column steps of
+ * igs_prep() elsewhere.  The same right-to-left walk, so nxt[], the runs and the return value
+ * are identical.
+ */
+static int igs_prep_neon( char *seq, int len, int *nxt, igs_run *runs, int *nrun )
+{
+	int k, n = 0, inrun = 0, i0 = len & ~15;
+	unsigned char c, *u = (unsigned char *)seq;
+	const uint8x16_t dash = vdupq_n_u8( '-' );
+	const int32x4_t four = vdupq_n_s32( 4 );
+	if( seq[len] != 0 ) return( 0 );
+	nxt[len] = len;
+#define IGS_PREP_STEP( K ) \
+	{ \
+		c = u[K]; \
+		if( c == 0 || c >= 0x80 ) return( 0 ); \
+		if( c == '-' ) \
+		{ \
+			nxt[K] = nxt[K+1]; \
+			if( !inrun ) { runs[n].e = K; inrun = 1; } \
+			runs[n].s = K; \
+		} \
+		else \
+		{ \
+			nxt[K] = K; \
+			if( inrun ) { n++; inrun = 0; } \
+		} \
+	}
+	for( k=len-1; k>=i0; k-- ) IGS_PREP_STEP( k )
+	for( ; k>=0; k-=16 )
+	{
+		int i = k - 15;
+		uint8x16_t x = vld1q_u8( u + i );
+		uint8x16_t g = vceqq_u8( x, dash );
+		if( vminvq_u8( x ) == 0 || vmaxvq_u8( x ) >= 0x80 ) return( 0 );
+		if( vminvq_u8( g ) )        /* all gaps */
+		{
+			int32x4_t v = vdupq_n_s32( nxt[i+16] );
+			vst1q_s32( nxt + i, v ); vst1q_s32( nxt + i + 4, v ); vst1q_s32( nxt + i + 8, v ); vst1q_s32( nxt + i + 12, v );
+			if( !inrun ) { runs[n].e = i + 15; inrun = 1; }
+			runs[n].s = i;
+		}
+		else if( !vmaxvq_u8( g ) )  /* no gaps */
+		{
+			int32x4_t v = { i, i+1, i+2, i+3 };
+			vst1q_s32( nxt + i, v ); v = vaddq_s32( v, four );
+			vst1q_s32( nxt + i + 4, v ); v = vaddq_s32( v, four );
+			vst1q_s32( nxt + i + 8, v ); v = vaddq_s32( v, four );
+			vst1q_s32( nxt + i + 12, v );
+			if( inrun ) { n++; inrun = 0; }
+		}
+		else
+		{
+			int kk;
+			for( kk=k; kk>=i; kk-- ) IGS_PREP_STEP( kk )
+		}
+	}
+#undef IGS_PREP_STEP
+	if( inrun ) n++;
+	for( k=0; k<n/2; k++ ) { igs_run t = runs[k]; runs[k] = runs[n-1-k]; runs[n-1-k] = t; }
+	*nrun = n;
+	return( 1 );
+}
+
+/*
+ * The per-pair int32 column sums, by table lookup.  Up to 7 characters (gaps included) get
+ * codes 0..6 and all others code 7; column k's score D[a][b] is entry
+ * code(a)*8 + code(b) of a 64-entry int16 table (0 where either code is 7), looked up 16
+ * columns at a time with tbl (low and high bytes separately).  The columns where either row
+ * has a code-7 character are then added from D directly (each row keeps a list of them).
+ * Integer sums: exact in any order, and equal to the scalar loop's.  Returns NULL (nothing
+ * done) when a score does not fit int16.
+ */
+static double *igs_colsums_neon( char **seq1, char **seq2, int clus1, int clus2, int len, int *dzi )
+{
+	unsigned char code[0x80], tlo[64], thi[64], *cb;
+	int i, j, k, a, b, nc = 0, nrow = clus1 + clus2, *rare, *nrare;
+	double *colsum;
+	uint8x16x4_t mlo, mhi, tl, th;
+
+	/* codes 0..6: the first 7 distinct characters of seq1[0] (on DNA: the gap, acgt, often n) */
+	memset( code, 7, sizeof( code ) );
+	{
+		unsigned char *s = (unsigned char *)seq1[0];
+		for( k=0; k<len && nc<7; k++ ) if( code[s[k]] == 7 ) code[s[k]] = nc++;
+	}
+	memset( tlo, 0, sizeof( tlo ) ); memset( thi, 0, sizeof( thi ) );
+	for( a=0; a<0x80; a++ ) if( code[a] != 7 ) for( b=0; b<0x80; b++ ) if( code[b] != 7 )
+	{
+		int v = dzi[a*0x80+b];
+		if( v < -32768 || v > 32767 ) return( NULL );
+		tlo[code[a]*8+code[b]] = (unsigned char)( v & 0xff );
+		thi[code[a]*8+code[b]] = (unsigned char)( ( v >> 8 ) & 0xff );
+	}
+	mlo = vld1q_u8_x4( code ); mhi = vld1q_u8_x4( code + 64 );
+	tl = vld1q_u8_x4( tlo ); th = vld1q_u8_x4( thi );
+	/* recode every row and list its code-7 columns */
+	cb = malloc( (size_t)nrow * ( len + 16 ) );
+	rare = malloc( sizeof( int ) * ( (size_t)nrow * len + 1 ) );
+	nrare = malloc( sizeof( int ) * ( nrow + 1 ) );
+	colsum = malloc( sizeof( double ) * clus1 * clus2 );
+	if( !cb || !rare || !nrare || !colsum ) { free( cb ); free( rare ); free( nrare ); free( colsum ); return( NULL ); }
+	nrare[0] = 0;
+	for( i=0; i<nrow; i++ )
+	{
+		unsigned char *s = (unsigned char *)( i < clus1 ? seq1[i] : seq2[i-clus1] ), *d = cb + (size_t)i * ( len + 16 );
+		int nr = nrare[i];
+		for( k=0; k+16<=len; k+=16 )
+		{
+			uint8x16_t x = vld1q_u8( s + k );
+			uint8x16_t y = vqtbx4q_u8( vqtbl4q_u8( mlo, x ), mhi, vsubq_u8( x, vdupq_n_u8( 64 ) ) );
+			vst1q_u8( d + k, y );
+			if( vmaxvq_u8( y ) == 7 )
+			{
+				int kk;
+				for( kk=k; kk<k+16; kk++ ) if( d[kk] == 7 ) rare[nr++] = kk;
+			}
+		}
+		for( ; k<len; k++ ) if( ( d[k] = code[s[k]] ) == 7 ) rare[nr++] = k;
+		nrare[i+1] = nr;
+		if( nr > ( i + 1 ) * ( len / 32 + 1 ) ) /* not DNA-like: leave it to the scalar loop */
+		{ free( cb ); free( rare ); free( nrare ); free( colsum ); return( NULL ); }
+	}
+	for( i=0; i<clus1; i++ )
+	{
+		unsigned char *c1 = cb + (size_t)i * ( len + 16 ), *m1 = (unsigned char *)seq1[i];
+		for( j=0; j<clus2; j++ )
+		{
+			unsigned char *c2 = cb + (size_t)( clus1 + j ) * ( len + 16 ), *m2 = (unsigned char *)seq2[j];
+			int32x4_t acc0 = vdupq_n_s32( 0 ), acc1 = vdupq_n_s32( 0 );
+			int sum, r;
+			for( k=0; k+16<=len; k+=16 )
+			{
+				uint8x16_t idx = vsliq_n_u8( vld1q_u8( c2 + k ), vld1q_u8( c1 + k ), 3 );
+				uint8x16_t lo = vqtbl4q_u8( tl, idx ), hi = vqtbl4q_u8( th, idx );
+				acc0 = vpadalq_s16( acc0, vreinterpretq_s16_u8( vzip1q_u8( lo, hi ) ) );
+				acc1 = vpadalq_s16( acc1, vreinterpretq_s16_u8( vzip2q_u8( lo, hi ) ) );
+			}
+			sum = vaddvq_s32( vaddq_s32( acc0, acc1 ) );
+			for( ; k<len; k++ ) if( c1[k] != 7 && c2[k] != 7 ) sum += dzi[(m1[k]<<7)|m2[k]];
+			/* columns with a code-7 character in row i, then those with one only in row j */
+			for( r=nrare[i]; r<nrare[i+1]; r++ ) { k = rare[r]; sum += dzi[(m1[k]<<7)|m2[k]]; }
+			for( r=nrare[clus1+j]; r<nrare[clus1+j+1]; r++ ) { k = rare[r]; if( c1[k] != 7 ) sum += dzi[(m1[k]<<7)|m2[k]]; }
+			colsum[i*clus2+j] = (double)sum;
+		}
+	}
+	free( cb ); free( rare ); free( nrare );
+	return( colsum );
+}
+#endif
+
+/* One pass over a gapped row: checks it is exactly len 7-bit characters, and builds
+   nxt[k] (first residue column >= k, len if none) and the list of gap stretches. */
+static int igs_prep( char *seq, int len, int *nxt, igs_run *runs, int *nrun )
+{
+#ifdef IGS_NEON
+	return( igs_prep_neon( seq, len, nxt, runs, nrun ) );
+#else
+	int k, n = 0, inrun = 0;
+	unsigned char c;
+	if( seq[len] != 0 ) return( 0 );
+	nxt[len] = len;
+	for( k=len-1; k>=0; k-- )
+	{
+		c = (unsigned char)seq[k];
+		if( c == 0 || c >= 0x80 ) return( 0 );
+		if( c == '-' )
+		{
+			nxt[k] = nxt[k+1];
+			if( !inrun ) { runs[n].e = k; inrun = 1; }
+			runs[n].s = k;
+		}
+		else
+		{
+			nxt[k] = k;
+			if( inrun ) { n++; inrun = 0; }
+		}
+	}
+	if( inrun ) n++;
+	/* runs were collected right to left; reverse to left-to-right (order does not affect sums) */
+	for( k=0; k<n/2; k++ ) { igs_run t = runs[k]; runs[k] = runs[n-1-k]; runs[n-1-k] = t; }
+	*nrun = n;
+	return( 1 );
+#endif
+}
+
+#if defined(MAFFT_POPCNT) && !defined(IGS_NEON)
+/*
+ * igsx_pairscores(): the pair scores of igs_pairscores() with bit masks.  Each row is read 64
+ * columns at a time into a gap mask and one mask per common letter (the IGSX_NC most frequent
+ * letters of its group that make up at least 1/64 of the group's residues; DNA: a, c, g, t).
+ * The column sum of a pair, the integer sum over columns of dzi[a][b] (0 where either is a gap),
+ * is
+ *   sum over common pairs (a, b) of dzi[a][b] * popcount( mask1_a & mask2_b )
+ *   + for each rare letter a of row i at column k: dzi[a][seq2_j[k]]
+ *   + for each rare letter b of row j at column k where row i has a common letter c: dzi[c][b],
+ * which counts every column once, summed exactly in 64 bits.  The gap stretches and "first
+ * residue column at or after k" come from the gap masks, and the gap terms are added to the pair
+ * score exactly as in igs_pairscores(), in the same order.  Returns 0 (nothing written) when a
+ * row is not exactly len 7-bit characters, a group has more than IGSX_MAXL letters, or the rare
+ * letters are too many to be worth it; igs_pairscores() then goes on without masks.
+ */
+#define IGSX_MAXL 32    /* distinct letters counted per group */
+#define IGSX_NC 6       /* letters that get a mask */
+typedef struct { int row, col, c; } igsx_rare;
+
+/* first column >= k without a gap in the gap mask g (nw words), len if there is none */
+static int igsx_nxt( uint64_t *g, int nw, int len, int k )
+{
+	int w = k >> 6;
+	uint64_t m = ~g[w] & ( ~0ULL << ( k & 63 ) );
+	while( !m )
+	{
+		if( ++w >= nw ) return( len );
+		m = ~g[w];
+	}
+	k = ( w << 6 ) + __builtin_ctzll( m );
+	return( k < len ? k : len );
+}
+
+/* bits 0 .. 63 of word w that are columns of the row */
+static uint64_t igsx_lenmask( int len, int w )
+{
+	return( ( len - w * 64 >= 64 ) ? ~0ULL : ( ( 1ULL << ( len - w * 64 ) ) - 1 ) );
+}
+
+/* the 64 bytes of word w of a row, for mafft_eq64(): they are in the row itself, or in pad, a
+   zero-padded copy of the last, shorter word */
+static unsigned char *igsx_word( unsigned char *s, int len, int w, unsigned char *pad )
+{
+	if( len - w * 64 >= 64 ) return( s + w * 64 );
+	memset( pad, 0, 64 );
+	memcpy( pad, s + w * 64, len - w * 64 );
+	return( pad );
+}
+
+/* pass 1 over a group: checks the rows (len 7-bit characters, then NUL) and counts each letter */
+static int igsx_count( char **seq, int n, int len, unsigned char *let, long *cnt, int *nlet )
+{
+	int r, w, q, nw = ( len + 63 ) / 64;
+	unsigned char pad[64];
+	*nlet = 0;
+	for( r=0; r<n; r++ )
+	{
+		unsigned char *s = (unsigned char *)seq[r];
+		if( s[len] != 0 ) return( 0 );
+		for( w=0; w<nw; w++ )
+		{
+			uint64_t lm = igsx_lenmask( len, w ), seen, rest;
+			unsigned char *x = igsx_word( s, len, w, pad );
+			seen = mafft_eq64( x, '-' );
+			for( q=0; q<*nlet; q++ )
+			{
+				uint64_t m = mafft_eq64( x, let[q] );
+				cnt[q] += __builtin_popcountll( m & lm );
+				seen |= m;
+			}
+			rest = ~seen & lm;
+			while( rest )
+			{
+				unsigned char c = s[w*64+__builtin_ctzll( rest )];
+				uint64_t m;
+				if( c == 0 || c >= 0x80 || *nlet >= IGSX_MAXL ) return( 0 );
+				q = (*nlet)++;
+				let[q] = c;
+				m = mafft_eq64( x, c ) & lm;
+				cnt[q] = __builtin_popcountll( m );
+				rest &= ~m;
+			}
+		}
+	}
+	return( 1 );
+}
+
+/* the common letters of a group: the most frequent first, at most IGSX_NC, each at least 1/64 of
+   the residues */
+static int igsx_common( unsigned char *let, long *cnt, int nlet, unsigned char *com, unsigned char *iscom )
+{
+	int q, k, nc = 0, used[IGSX_MAXL];
+	long tot = 0;
+	for( q=0; q<nlet; q++ ) { tot += cnt[q]; used[q] = 0; }
+	memset( iscom, 0, 0x80 );
+	while( nc < IGSX_NC )
+	{
+		k = -1;
+		for( q=0; q<nlet; q++ ) if( !used[q] && ( k < 0 || cnt[q] > cnt[k] ) ) k = q;
+		if( k < 0 || cnt[k] * 64 < tot ) break;
+		used[k] = 1;
+		com[nc++] = let[k];
+		iscom[let[k]] = 1;
+	}
+	return( nc );
+}
+
+/* pass 2 over a row: gap mask, the masks of the common letters, and the rare letters' columns */
+static int igsx_row( unsigned char *s, int len, int nw8, uint64_t *gap, uint64_t *pl, unsigned char *com, int nc,
+                     igsx_rare *rare, int nrare, int maxrare, int row )
+{
+	int w, q, nw = ( len + 63 ) / 64;
+	unsigned char pad[64];
+	for( w=0; w<nw; w++ )
+	{
+		uint64_t lm = igsx_lenmask( len, w ), seen, rest;
+		unsigned char *x = igsx_word( s, len, w, pad );
+		seen = gap[w] = mafft_eq64( x, '-' ) & lm;
+		for( q=0; q<nc; q++ )
+		{
+			uint64_t m = mafft_eq64( x, com[q] ) & lm;
+			pl[q*nw8+w] = m;
+			seen |= m;
+		}
+		rest = ~seen & lm;
+		while( rest )
+		{
+			int b = __builtin_ctzll( rest );
+			if( nrare >= maxrare ) return( -1 );
+			rare[nrare].row = row;
+			rare[nrare].col = w * 64 + b;
+			rare[nrare].c = s[w*64+b];
+			nrare++;
+			rest &= rest - 1;
+		}
+	}
+	for( ; w<nw8; w++ )
+	{
+		gap[w] = 0;
+		for( q=0; q<nc; q++ ) pl[q*nw8+w] = 0;
+	}
+	return( nrare );
+}
+
+/* the gap stretches of a row, left to right, from its gap mask; returns their number */
+static int igsx_runs( uint64_t *g, int nw, int len, igs_run *runs )
+{
+	int w, n = 0, inrun = 0, s = 0;
+	uint64_t prevtop = 0;
+	for( w=0; w<nw; w++ )
+	{
+		uint64_t x = g[w] ^ ( ( g[w] << 1 ) | prevtop );
+		prevtop = g[w] >> 63;
+		while( x )
+		{
+			int b = __builtin_ctzll( x ), pos = w * 64 + b;
+			if( ( g[w] >> b ) & 1 ) { s = pos; inrun = 1; }
+			else { runs[n].s = s; runs[n].e = pos - 1; n++; inrun = 0; }
+			x &= x - 1;
+		}
+	}
+	if( inrun ) { runs[n].s = s; runs[n].e = len - 1; n++; }
+	return( n );
+}
+
+static int igsx_pairscores( char **seq1, char **seq2, int clus1, int clus2, int len, double *out, int *dzi )
+{
+	int nw = ( len + 63 ) / 64, nw8 = ( nw + 7 ) & ~7, nrow = clus1 + clus2;
+	int i, j, q1, q2, r, n1, n2, c, na1, na2, nc1, nc2, nr1, nr2, maxrare, d[IGSX_NC][IGSX_NC];
+	unsigned char let1[IGSX_MAXL], let2[IGSX_MAXL], com1[IGSX_NC], com2[IGSX_NC];
+	unsigned char iscom1[0x80], iscom2[0x80];
+	long cnt1[IGSX_MAXL], cnt2[IGSX_MAXL];
+	uint64_t *gap, *pl;
+	long long *cs;
+	igs_run *runbuf;
+	igsx_rare *rare1, *rare2;
+	int *nrun;
+	size_t rstride = (size_t)len / 2 + 2;
+
+	if( len < 1 ) return( 0 );
+	if( !igsx_count( seq1, clus1, len, let1, cnt1, &na1 ) ) return( 0 );
+	if( !igsx_count( seq2, clus2, len, let2, cnt2, &na2 ) ) return( 0 );
+	nc1 = igsx_common( let1, cnt1, na1, com1, iscom1 );
+	nc2 = igsx_common( let2, cnt2, na2, com2, iscom2 );
+	/* each rare letter costs a pass over the other group; beyond this many, igs_pairscores() is
+	   cheaper */
+	maxrare = 16 + len / 8;
+	gap = malloc( sizeof( uint64_t ) * nw8 * nrow );
+	pl = malloc( sizeof( uint64_t ) * nw8 * IGSX_NC * nrow );
+	runbuf = malloc( sizeof( igs_run ) * rstride * nrow );
+	nrun = malloc( sizeof( int ) * nrow );
+	rare1 = malloc( sizeof( igsx_rare ) * ( maxrare + 1 ) );
+	rare2 = malloc( sizeof( igsx_rare ) * ( maxrare + 1 ) );
+	cs = malloc( sizeof( long long ) * clus1 * clus2 );
+	if( !gap || !pl || !runbuf || !nrun || !rare1 || !rare2 || !cs )
+	{
+		free( gap ); free( pl ); free( runbuf ); free( nrun ); free( rare1 ); free( rare2 ); free( cs );
+		return( 0 );
+	}
+	nr1 = nr2 = 0;
+	for( i=0; i<clus1 && nr1>=0; i++ )
+		nr1 = igsx_row( (unsigned char *)seq1[i], len, nw8, gap + (size_t)i * nw8,
+		                pl + (size_t)i * nw8 * IGSX_NC, com1, nc1, rare1, nr1, maxrare, i );
+	for( j=0; j<clus2 && nr1>=0 && nr2>=0; j++ )
+		nr2 = igsx_row( (unsigned char *)seq2[j], len, nw8, gap + (size_t)( clus1 + j ) * nw8,
+		                pl + (size_t)( clus1 + j ) * nw8 * IGSX_NC, com2, nc2, rare2, nr2, maxrare, j );
+	if( nr1 < 0 || nr2 < 0 )
+	{
+		free( gap ); free( pl ); free( runbuf ); free( nrun ); free( rare1 ); free( rare2 ); free( cs );
+		return( 0 );
+	}
+	for( q1=0; q1<nc1; q1++ ) for( q2=0; q2<nc2; q2++ ) d[q1][q2] = dzi[com1[q1]*0x80+com2[q2]];
+	for( r=0; r<nrow; r++ ) nrun[r] = igsx_runs( gap + (size_t)r * nw8, nw, len, runbuf + rstride * r );
+
+	/* column sums: common letter pairs by popcount, then the rare letters' columns */
+	for( i=0; i<clus1; i++ )
+	{
+		uint64_t *p1 = pl + (size_t)i * nw8 * IGSX_NC;
+		for( j=0; j<clus2; j++ )
+		{
+			uint64_t *p2 = pl + (size_t)( clus1 + j ) * nw8 * IGSX_NC;
+			long long acc = 0;
+			int w;
+			for( q1=0; q1<nc1; q1++ ) for( q2=0; q2<nc2; q2++ )
+			{
+				uint64_t *a = p1 + q1 * nw8, *b = p2 + q2 * nw8;
+				long long n = 0;
+				if( d[q1][q2] == 0 ) continue;
+				for( w=0; w<nw8; w++ ) n += __builtin_popcountll( a[w] & b[w] );
+				acc += n * d[q1][q2];
+			}
+			cs[i*clus2+j] = acc;
+		}
+	}
+	for( r=0; r<nr1; r++ )
+	{
+		int *row = dzi + rare1[r].c * 0x80, k = rare1[r].col;
+		long long *csi = cs + (size_t)rare1[r].row * clus2;
+		for( j=0; j<clus2; j++ ) csi[j] += row[(unsigned char)seq2[j][k]];
+	}
+	for( r=0; r<nr2; r++ )
+	{
+		int b = rare2[r].c, k = rare2[r].col;
+		long long *csj = cs + rare2[r].row;
+		for( i=0; i<clus1; i++ )
+		{
+			unsigned char a = (unsigned char)seq1[i][k];
+			if( iscom1[a] ) csj[(size_t)i*clus2] += dzi[a*0x80+b];
+		}
+	}
+
+	for( i=0; i<clus1; i++ )
+	{
+		uint64_t *g1 = gap + (size_t)i * nw8;
+		igs_run *run1 = runbuf + rstride * i;
+		unsigned char *m1 = (unsigned char *)seq1[i];
+		for( j=0; j<clus2; j++ )
+		{
+			uint64_t *g2 = gap + (size_t)( clus1 + j ) * nw8;
+			igs_run *run2 = runbuf + rstride * ( clus1 + j );
+			unsigned char *m2 = (unsigned char *)seq2[j];
+			double tmpscore = (double)cs[i*clus2+j], s;
+
+			n1 = nrun[i];
+			for( r=0; r<n1; r++ )
+			{
+				c = igsx_nxt( g2, nw, len, run1[r].s );
+				if( c <= run1[r].e )
+				{
+					s = amino_dis_consweight_multi['-'][m2[c]];
+					tmpscore += (double)penalty + s * (double)( 2 + run1[r].e - c );
+				}
+			}
+			n2 = nrun[clus1+j];
+			for( r=0; r<n2; r++ )
+			{
+				c = igsx_nxt( g1, nw, len, run2[r].s );
+				if( c <= run2[r].e )
+				{
+					s = amino_dis_consweight_multi[m1[c]]['-'];
+					tmpscore += (double)penalty + s * (double)( 2 + run2[r].e - c );
+				}
+			}
+			out[i*clus2+j] = tmpscore;
+		}
+	}
+	free( gap ); free( pl ); free( runbuf ); free( nrun ); free( rare1 ); free( rare2 ); free( cs );
+	return( 1 );
+}
+
+typedef struct { uint64_t a, c, g, t, com, pur, pyr; } igsx_dnaw;
+typedef struct { uint64_t m; int w; } igsx_srun;
+typedef struct { uint64_t m0, m1; int w0, w1; } igsx_mrun;
+
+/* One pass over a row for igsx_pairscores_dna(): the gap mask, per word the masks of a, c, g, t,
+   of the four together (com), of the purines and of the pyrimidines, and the list of the other
+   ("rare") characters.  Returns the new length of that list, or -1 when the row is not len 7-bit
+   characters followed by NUL or the list would exceed maxrare. */
+#if defined(MAFFT_AVX2)
+/* mafft_eq64() for a word that is already loaded: bytes 0..31 in x0, bytes 32..63 in x1 */
+#define IGSX_EQ64( c ) ( (uint64_t)(unsigned int)_mm256_movemask_epi8( _mm256_cmpeq_epi8( x0, (c) ) ) \
+                       | ( (uint64_t)(unsigned int)_mm256_movemask_epi8( _mm256_cmpeq_epi8( x1, (c) ) ) << 32 ) )
+#endif
+static int igsx_dna_row( unsigned char *s, int len, int nw, uint64_t *gap, igsx_dnaw *dw,
+                         igsx_rare *rare, int nrare, int maxrare, int row )
+{
+	int w;
+	unsigned char pad[64];
+#if defined(MAFFT_AVX2)
+	const __m256i vgap = _mm256_set1_epi8( '-' );
+	const __m256i va = _mm256_set1_epi8( 'a' );
+	const __m256i vc = _mm256_set1_epi8( 'c' );
+	const __m256i vg = _mm256_set1_epi8( 'g' );
+	const __m256i vt = _mm256_set1_epi8( 't' );
+#endif
+	if( s[len] != 0 ) return( -1 );
+	for( w=0; w<nw; w++ )
+	{
+		uint64_t lm = igsx_lenmask( len, w ), mg, ma, mc, mgg, mt, com, rest;
+		unsigned char *x = igsx_word( s, len, w, pad );
+#if defined(MAFFT_AVX2)
+		__m256i x0 = _mm256_loadu_si256( (const __m256i *)x );
+		__m256i x1 = _mm256_loadu_si256( (const __m256i *)( x + 32 ) );
+		mg  = IGSX_EQ64( vgap ) & lm;
+		ma  = IGSX_EQ64( va ) & lm;
+		mc  = IGSX_EQ64( vc ) & lm;
+		mgg = IGSX_EQ64( vg ) & lm;
+		mt  = IGSX_EQ64( vt ) & lm;
+#else
+		mg  = mafft_eq64( x, '-' ) & lm;
+		ma  = mafft_eq64( x, 'a' ) & lm;
+		mc  = mafft_eq64( x, 'c' ) & lm;
+		mgg = mafft_eq64( x, 'g' ) & lm;
+		mt  = mafft_eq64( x, 't' ) & lm;
+#endif
+		com = ma | mc | mgg | mt;
+		gap[w] = mg;
+		dw[w].a = ma; dw[w].c = mc; dw[w].g = mgg; dw[w].t = mt;
+		dw[w].com = com; dw[w].pur = ma | mgg; dw[w].pyr = mc | mt;
+		rest = ~( mg | com ) & lm;
+		while( rest )
+		{
+			int b = __builtin_ctzll( rest );
+			unsigned char ch = s[w*64+b];
+			if( ch == 0 || ch >= 0x80 || nrare >= maxrare ) return( -1 );
+			rare[nrare].row = row;
+			rare[nrare].col = w * 64 + b;
+			rare[nrare].c = ch;
+			nrare++;
+			rest &= rest - 1;
+		}
+	}
+	return( nrare );
+}
+
+/* The gap stretches of a row as masks: those inside one 64-column word (srun: the word and the
+   mask of the stretch) and those that span words (mrun: first and last word, and the masks of
+   the stretch in each). */
+static void igsx_runs_split( uint64_t *g, int nw, int len, igsx_srun *srun, int *ns_out, igsx_mrun *mrun,
+                             int *nm_out )
+{
+	int w, ns = 0, nm = 0, inrun = 0, s = 0;
+	uint64_t prevtop = 0;
+	for( w=0; w<nw; w++ )
+	{
+		uint64_t x = g[w] ^ ( ( g[w] << 1 ) | prevtop );
+		prevtop = g[w] >> 63;
+		while( x )
+		{
+			int b = __builtin_ctzll( x ), pos = w * 64 + b;
+			if( ( g[w] >> b ) & 1 ) { s = pos; inrun = 1; }
+			else
+			{
+				int e = pos - 1, w0 = s >> 6, w1 = e >> 6;
+				uint64_t m0 = ( ~0ULL ) << ( s & 63 ), m1 = ( ~0ULL ) >> ( 63 - ( e & 63 ) );
+				if( w0 == w1 ) { srun[ns].w = w0; srun[ns].m = m0 & m1; ns++; }
+				else { mrun[nm].w0 = w0; mrun[nm].w1 = w1; mrun[nm].m0 = m0; mrun[nm].m1 = m1; nm++; }
+				inrun = 0;
+			}
+			x &= x - 1;
+		}
+	}
+	if( inrun )
+	{
+		int e = len - 1, w0 = s >> 6, w1 = e >> 6;
+		uint64_t m0 = ( ~0ULL ) << ( s & 63 ), m1 = ( ~0ULL ) >> ( 63 - ( e & 63 ) );
+		if( w0 == w1 ) { srun[ns].w = w0; srun[ns].m = m0 & m1; ns++; }
+		else { mrun[nm].w0 = w0; mrun[nm].w1 = w1; mrun[nm].m0 = m0; mrun[nm].m1 = m1; nm++; }
+	}
+	*ns_out = ns; *nm_out = nm;
+}
+
+/* igsx_nxt() that stops after word endw: for a stretch that ends in that word the answer is the
+   same whenever it lies inside the stretch, which is all the callers test */
+static int igsx_nxt_lim( uint64_t *g, int endw, int len, int k )
+{
+	int w = k >> 6;
+	uint64_t m = ~g[w] & ( ~0ULL << ( k & 63 ) );
+	while( !m )
+	{
+		if( ++w > endw ) return( len );
+		m = ~g[w];
+	}
+	k = ( w << 6 ) + __builtin_ctzll( m );
+	return( k < len ? k : len );
+}
+
+/*
+ * igsx_pairscores() for the usual nucleotide matrices: a match score M on the diagonal and
+ * either one mismatch score, or one for transitions (a-g, c-t) and one for transversions.
+ * With n_com the number of columns where both rows have one of a, c, g, t, n_cls the number where
+ * both have a purine or both a pyrimidine, and n_eq the number where they have the same letter,
+ * the column sum over these four letters is
+ *     n_com * Tv + n_cls * ( Ts - Tv ) + n_eq * ( M - Ts )
+ * (the middle term drops out when Ts == Tv): two or three population counts per 64 columns
+ * instead of sixteen.  The other letters are added one by one as in igsx_pairscores().
+ * When also every D['-'][x] and D[x]['-'] is +0.0, each gap term of the formula is just the
+ * penalty, so the gap terms of a pair are penalty times the number of gap stretches in which
+ * the other row has a residue; that number is counted from the masks (hits).
+ * All sums are 64-bit integers.  Returns 0 (nothing written) when the matrix is not of this
+ * form, a row is not len 7-bit characters followed by NUL, or there are too many other letters.
+ */
+static int igsx_pairscores_dna( char **seq1, char **seq2, int clus1, int clus2, int len, double *out, int *dzi,
+                                int dzmax, int gap_s_zero )
+{
+	static const unsigned char dna[4] = { 'a', 'c', 'g', 't' };
+	int nw = ( len + 63 ) / 64, nrow = clus1 + clus2;
+	int i, j, q1, q2, r, nr1, nr2, maxrare, d[4][4], mode = 0;
+	int dM = 0, dTs = 0, dTv = 0;
+	unsigned char iscom1[0x80];
+	uint64_t *gap = NULL;
+	igsx_dnaw *dw = NULL;
+	igsx_rare *rare1 = NULL, *rare2 = NULL;
+	long long *cs = NULL;
+	igsx_srun *srunbuf = NULL;
+	igsx_mrun *mrunbuf = NULL;
+	igs_run *runbuf = NULL;
+	int *nsrun = NULL, *nmrun = NULL, *nrun = NULL;
+	size_t rstride = (size_t)len / 2 + 2;
+	int use_gap_zero;
+
+	if( len < 1 ) return( 0 );
+	for( q1=0; q1<4; q1++ ) for( q2=0; q2<4; q2++ ) d[q1][q2] = dzi[dna[q1]*0x80+dna[q2]];
+	if( d[0][0] == d[1][1] && d[0][0] == d[2][2] && d[0][0] == d[3][3] )
+	{
+		int tv = d[0][1], ts = d[0][2];
+		if( d[0][3] == tv && d[1][0] == tv && d[1][2] == tv && d[2][1] == tv && d[2][3] == tv &&
+		    d[3][0] == tv && d[3][2] == tv && d[2][0] == ts && d[1][3] == ts && d[3][1] == ts )
+		{
+			dM = d[0][0]; dTs = ts; dTv = tv;
+			mode = ( ts == tv ) ? 1 : 2;
+		}
+	}
+	if( mode == 0 ) return( 0 ); /* another matrix: left to igsx_pairscores() */
+
+	maxrare = 16 + len / 8;
+	gap = malloc( sizeof( uint64_t ) * (size_t)nw * nrow );
+	dw = malloc( sizeof( igsx_dnaw ) * (size_t)nw * nrow );
+	rare1 = malloc( sizeof( igsx_rare ) * (size_t)( maxrare + 1 ) );
+	rare2 = malloc( sizeof( igsx_rare ) * (size_t)( maxrare + 1 ) );
+	cs = malloc( sizeof( long long ) * (size_t)clus1 * clus2 );
+	if( !gap || !dw || !rare1 || !rare2 || !cs ) goto fail;
+
+	nr1 = nr2 = 0;
+	for( i=0; i<clus1 && nr1>=0; i++ )
+		nr1 = igsx_dna_row( (unsigned char *)seq1[i], len, nw, gap + (size_t)i * nw, dw + (size_t)i * nw,
+		                    rare1, nr1, maxrare, i );
+	for( j=0; j<clus2 && nr1>=0 && nr2>=0; j++ )
+		nr2 = igsx_dna_row( (unsigned char *)seq2[j], len, nw, gap + (size_t)( clus1 + j ) * nw,
+		                    dw + (size_t)( clus1 + j ) * nw, rare2, nr2, maxrare, j );
+	if( nr1 < 0 || nr2 < 0 ) goto fail;
+
+	/* column sums over a, c, g, t: mode 1, one mismatch score; mode 2, transitions and transversions */
+	if( mode == 1 )
+	{
+		long long dbase = dTv, ddiff = (long long)dM - (long long)dTv;
+		for( i=0; i<clus1; i++ )
+		{
+			const igsx_dnaw *p1 = dw + (size_t)i * nw;
+			for( j=0; j<clus2; j++ )
+			{
+				const igsx_dnaw *p2 = dw + (size_t)( clus1 + j ) * nw;
+				long long n_com = 0, n_eq = 0;
+				int w;
+				for( w=0; w<nw; w++ )
+				{
+					n_com += __builtin_popcountll( p1[w].com & p2[w].com );
+					n_eq  += __builtin_popcountll( ( p1[w].a & p2[w].a ) | ( p1[w].c & p2[w].c )
+					                             | ( p1[w].g & p2[w].g ) | ( p1[w].t & p2[w].t ) );
+				}
+				cs[(size_t)i*clus2+j] = n_com * dbase + n_eq * ddiff;
+			}
+		}
+	}
+	else
+	{
+		long long w_com = dTv, w_cls = (long long)dTs - (long long)dTv, w_eq = (long long)dM - (long long)dTs;
+		for( i=0; i<clus1; i++ )
+		{
+			const igsx_dnaw *p1 = dw + (size_t)i * nw;
+			for( j=0; j<clus2; j++ )
+			{
+				const igsx_dnaw *p2 = dw + (size_t)( clus1 + j ) * nw;
+				long long n_com = 0, n_cls = 0, n_eq = 0;
+				int w;
+				for( w=0; w<nw; w++ )
+				{
+					n_com += __builtin_popcountll( p1[w].com & p2[w].com );
+					n_cls += __builtin_popcountll( ( p1[w].pur & p2[w].pur ) | ( p1[w].pyr & p2[w].pyr ) );
+					n_eq  += __builtin_popcountll( ( p1[w].a & p2[w].a ) | ( p1[w].c & p2[w].c )
+					                             | ( p1[w].g & p2[w].g ) | ( p1[w].t & p2[w].t ) );
+				}
+				cs[(size_t)i*clus2+j] = n_com * w_com + n_cls * w_cls + n_eq * w_eq;
+			}
+		}
+	}
+
+	if( nr1 )
+	{
+		for( r=0; r<nr1; r++ )
+		{
+			int *row = dzi + rare1[r].c * 0x80, k = rare1[r].col;
+			long long *csi = cs + (size_t)rare1[r].row * clus2;
+			for( j=0; j<clus2; j++ ) csi[j] += row[(unsigned char)seq2[j][k]];
+		}
+	}
+	if( nr2 )
+	{
+		memset( iscom1, 0, sizeof( iscom1 ) );
+		iscom1['a'] = iscom1['c'] = iscom1['g'] = iscom1['t'] = 1;
+		for( r=0; r<nr2; r++ )
+		{
+			int b = rare2[r].c, k = rare2[r].col;
+			long long *csj = cs + rare2[r].row;
+			for( i=0; i<clus1; i++ )
+			{
+				unsigned char a = (unsigned char)seq1[i][k];
+				if( iscom1[a] ) csj[(size_t)i*clus2] += dzi[a*0x80+b];
+			}
+		}
+	}
+
+	/* The gap terms as a count: only when every sum below stays under 2^52, so that adding
+	   (double)penalty once per hit gives the same double as (double)( cs + hits * penalty ). */
+	use_gap_zero = gap_s_zero
+	            && ( (double)dzmax * (double)len + 2.0 * (double)rstride * fabs( (double)penalty ) < 4.0e15 );
+	if( use_gap_zero )
+	{
+		size_t mstride = (size_t)nw + 2;
+		srunbuf = malloc( sizeof( igsx_srun ) * rstride * nrow );
+		mrunbuf = malloc( sizeof( igsx_mrun ) * mstride * nrow );
+		nsrun = malloc( sizeof( int ) * nrow );
+		nmrun = malloc( sizeof( int ) * nrow );
+		if( !srunbuf || !mrunbuf || !nsrun || !nmrun ) goto fail;
+		for( r=0; r<nrow; r++ )
+			igsx_runs_split( gap + (size_t)r * nw, nw, len, srunbuf + rstride * r, &nsrun[r],
+			                 mrunbuf + mstride * r, &nmrun[r] );
+		for( i=0; i<clus1; i++ )
+		{
+			const uint64_t *g1 = gap + (size_t)i * nw;
+			const igsx_srun *sr1 = srunbuf + rstride * i;
+			const igsx_mrun *mr1 = mrunbuf + mstride * i;
+			int ns1 = nsrun[i], nm1 = nmrun[i];
+			for( j=0; j<clus2; j++ )
+			{
+				const uint64_t *g2 = gap + (size_t)( clus1 + j ) * nw;
+				const igsx_srun *sr2 = srunbuf + rstride * ( clus1 + j );
+				const igsx_mrun *mr2 = mrunbuf + mstride * ( clus1 + j );
+				int ns2 = nsrun[clus1+j], nm2 = nmrun[clus1+j];
+				long long hits = 0;
+				for( r=0; r<ns1; r++ ) hits += ( ( ~g2[sr1[r].w] ) & sr1[r].m ) != 0;
+				for( r=0; r<nm1; r++ )
+				{
+					int w0 = mr1[r].w0, w1 = mr1[r].w1;
+					if( ( ( ~g2[w0] ) & mr1[r].m0 ) | ( ( ~g2[w1] ) & mr1[r].m1 ) ) hits++;
+					else { int w; for( w=w0+1; w<w1; w++ ) if( ~g2[w] ) { hits++; break; } }
+				}
+				for( r=0; r<ns2; r++ ) hits += ( ( ~g1[sr2[r].w] ) & sr2[r].m ) != 0;
+				for( r=0; r<nm2; r++ )
+				{
+					int w0 = mr2[r].w0, w1 = mr2[r].w1;
+					if( ( ( ~g1[w0] ) & mr2[r].m0 ) | ( ( ~g1[w1] ) & mr2[r].m1 ) ) hits++;
+					else { int w; for( w=w0+1; w<w1; w++ ) if( ~g1[w] ) { hits++; break; } }
+				}
+				out[(size_t)i*clus2+j] = (double)( cs[(size_t)i*clus2+j] + hits * (long long)penalty );
+			}
+		}
+	}
+	else
+	{
+		runbuf = malloc( sizeof( igs_run ) * rstride * nrow );
+		nrun = malloc( sizeof( int ) * nrow );
+		if( !runbuf || !nrun ) goto fail;
+		for( r=0; r<nrow; r++ ) nrun[r] = igsx_runs( gap + (size_t)r * nw, nw, len, runbuf + rstride * r );
+		for( i=0; i<clus1; i++ )
+		{
+			uint64_t *g1 = gap + (size_t)i * nw;
+			igs_run *run1 = runbuf + rstride * i;
+			unsigned char *m1 = (unsigned char *)seq1[i];
+			int n1 = nrun[i];
+			for( j=0; j<clus2; j++ )
+			{
+				uint64_t *g2 = gap + (size_t)( clus1 + j ) * nw;
+				igs_run *run2 = runbuf + rstride * ( clus1 + j );
+				unsigned char *m2 = (unsigned char *)seq2[j];
+				int n2 = nrun[clus1+j], c;
+				double tmpscore = (double)cs[(size_t)i*clus2+j], s;
+				for( r=0; r<n1; r++ )
+				{
+					c = igsx_nxt_lim( g2, run1[r].e >> 6, len, run1[r].s );
+					if( c <= run1[r].e )
+					{
+						s = amino_dis_consweight_multi['-'][m2[c]];
+						tmpscore += (double)penalty + s * (double)( 2 + run1[r].e - c );
+					}
+				}
+				for( r=0; r<n2; r++ )
+				{
+					c = igsx_nxt_lim( g1, run2[r].e >> 6, len, run2[r].s );
+					if( c <= run2[r].e )
+					{
+						s = amino_dis_consweight_multi[m1[c]]['-'];
+						tmpscore += (double)penalty + s * (double)( 2 + run2[r].e - c );
+					}
+				}
+				out[(size_t)i*clus2+j] = tmpscore;
+			}
+		}
+	}
+
+	free( gap ); free( dw ); free( rare1 ); free( rare2 ); free( cs );
+	free( srunbuf ); free( mrunbuf ); free( nsrun ); free( nmrun ); free( runbuf ); free( nrun );
+	return( 1 );
+
+fail:
+	free( gap ); free( dw ); free( rare1 ); free( rare2 ); free( cs );
+	free( srunbuf ); free( mrunbuf ); free( nsrun ); free( nmrun ); free( runbuf ); free( nrun );
+	return( 0 );
+}
+#endif
+
+/* The tmpscore of intergroup_score() for every pair (i,j), into out[i*clus2+j].  With an
+   integer-valued matrix each tmpscore is an exact integer, so how it is summed does not matter.
+   Returns 0 (nothing written) when the matrix is not integral or a row is not len 7-bit
+   characters followed by NUL. */
+static int igs_pairscores( char **seq1, char **seq2, int clus1, int clus2, int len, double *out )
+{
+	static TLS double **tabsrc = NULL;
+	static TLS int tabgen = -1;
+	static TLS int integral = -1;
+	static TLS double *dz = NULL; /* D with gap row/column zeroed, indexed [a*256+b] */
+	static TLS int *dzi = NULL;   /* same, as int32, indexed [a*128+b] */
+	static TLS int dzmax = 0;
+	static TLS int gap_s_zero = 0;
+	int i, j, k, r, n1, n2, c, ok = 1;
+	int *nxtbuf, **nxt1, **nxt2, *nrun1, *nrun2;
+	igs_run *runbuf, **run1, **run2;
+	double tmpscore, s, *colsum = NULL;
+	size_t stride = (size_t)len + 1, rstride = (size_t)len / 2 + 2;
+
+	/* The tables below are rebuilt when the matrix changes.  It can be freed and rebuilt at the
+	   same address (freeconstants(), then constants() with other settings, when MAFFT is used as
+	   a library), so constants_generation decides, not the pointer alone. */
+	if( tabsrc != amino_dis_consweight_multi || tabgen != constants_generation )
+	{
+		tabsrc = amino_dis_consweight_multi;
+		tabgen = constants_generation;
+		/* amino_dis_consweight_multi may be only 0x80 x 0x80 (charsize); use 7-bit characters only. */
+		if( !dz ) dz = calloc( 0x10000, sizeof( double ) );
+		if( !dzi ) dzi = calloc( 0x4000, sizeof( int ) );
+		if( !dz || !dzi ) { tabsrc = NULL; return( 0 ); } /* out of memory: retried next call */
+		integral = 1;
+		dzmax = 0;
+		gap_s_zero = 1;
+		for( i=0; i<0x80 && integral; i++ ) for( j=0; j<0x80; j++ )
+		{
+			double v = amino_dis_consweight_multi[i][j];
+			if( v != (double)(long long)v || fabs( v ) > 1e9 ) { integral = 0; break; }
+			if( ( i == '-' || j == '-' ) && ( v != 0.0 || signbit( v ) ) ) gap_s_zero = 0;
+			dz[i*0x100+j] = ( i == '-' || j == '-' ) ? 0.0 : v;
+			dzi[i*0x80+j] = (int)dz[i*0x100+j];
+			if( abs( dzi[i*0x80+j] ) > dzmax ) dzmax = abs( dzi[i*0x80+j] );
+		}
+	}
+	if( !integral ) return( 0 );
+	/* Bit masks and population counts where the processor has the instruction, except that the
+	   macOS build leaves two large groups to the matrix product of igs_colsums() and the Linux
+	   arm64 build uses its NEON table lookup (igs_colsums_neon()) throughout. */
+#if defined(MAFFT_POPCNT) && !defined(IGS_NEON)
+#if defined(__APPLE__)
+	if( MIN( clus1, clus2 ) < 24 )
+#endif
+	{
+		if( igsx_pairscores_dna( seq1, seq2, clus1, clus2, len, out, dzi, dzmax, gap_s_zero ) )
+		{
+			if( MAFFT_SELFCHECK )
+			{
+				size_t np = (size_t)clus1 * clus2, kk;
+				double *ref = malloc( sizeof( double ) * np );
+				if( !ref ) ErrorExit( "Cannot allocate check buffer." );
+				if( !igsx_pairscores( seq1, seq2, clus1, clus2, len, ref, dzi ) )
+					SELFCHECK_FAIL( "igsx_pairscores() declined rows that igsx_pairscores_dna() accepted" );
+				for( kk=0; kk<np; kk++ )
+				{
+					if( memcmp( &out[kk], &ref[kk], sizeof( double ) ) )
+						SELFCHECK_FAIL( "pair %zu/%zu (%dx%d len=%d) got=%.17g ref=%.17g",
+						                kk, np, clus1, clus2, len, out[kk], ref[kk] );
+				}
+				free( ref );
+			}
+			return( 1 );
+		}
+		if( igsx_pairscores( seq1, seq2, clus1, clus2, len, out, dzi ) ) return( 1 );
+	}
+#endif
+
+	nxtbuf = malloc( sizeof( int ) * stride * ( clus1 + clus2 ) );
+	runbuf = malloc( sizeof( igs_run ) * rstride * ( clus1 + clus2 ) );
+	nxt1 = malloc( sizeof( int * ) * clus1 );
+	run1 = malloc( sizeof( igs_run * ) * clus1 );
+	nrun1 = malloc( sizeof( int ) * clus1 );
+	nxt2 = malloc( sizeof( int * ) * clus2 );
+	run2 = malloc( sizeof( igs_run * ) * clus2 );
+	nrun2 = malloc( sizeof( int ) * clus2 );
+	if( !nxtbuf || !runbuf || !nxt1 || !run1 || !nrun1 || !nxt2 || !run2 || !nrun2 ) ok = 0;
+	for( i=0; i<clus1 && ok; i++ )
+	{
+		nxt1[i] = nxtbuf + stride * i;
+		run1[i] = runbuf + rstride * i;
+		ok = igs_prep( seq1[i], len, nxt1[i], run1[i], nrun1+i );
+	}
+	for( j=0; j<clus2 && ok; j++ )
+	{
+		nxt2[j] = nxtbuf + stride * ( clus1 + j );
+		run2[j] = runbuf + rstride * ( clus1 + j );
+		ok = igs_prep( seq2[j], len, nxt2[j], run2[j], nrun2+j );
+	}
+	if( !ok )
+	{
+		free( nxtbuf ); free( runbuf );
+		free( nxt1 ); free( run1 ); free( nrun1 );
+		free( nxt2 ); free( run2 ); free( nrun2 );
+		return( 0 );
+	}
+
+	/* Column sums: one matrix product when both groups are large (macOS); otherwise an int32 sum
+	   per pair, which cannot overflow below the bound tested. */
+	if( MIN( clus1, clus2 ) >= 24 ) colsum = igs_colsums( seq1, seq2, clus1, clus2, len, dz );
+#ifdef IGS_NEON
+	if( !colsum && (double)dzmax * len < 1.0e9 ) colsum = igs_colsums_neon( seq1, seq2, clus1, clus2, len, dzi );
+#endif
+	if( !colsum && (double)dzmax * len < 1.0e9 )
+	{
+		colsum = malloc( sizeof( double ) * clus1 * clus2 ); /* NULL: summed per pair below */
+		for( i=0; colsum && i<clus1; i++ )
+		{
+			unsigned char *m1 = (unsigned char *)seq1[i];
+			for( j=0; j<clus2; j++ )
+			{
+				unsigned char *m2 = (unsigned char *)seq2[j];
+				int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+				k = 0;
+#if defined(MAFFT_AVX512)
+				/* integer sums (every partial below dzmax*len < 1e9): exact in any order */
+				{
+					__m512i acc = _mm512_setzero_si512();
+					for( ; k+16<=len; k+=16 )
+					{
+						__m512i a = _mm512_cvtepu8_epi32( _mm_loadu_si128( (__m128i *)( m1 + k ) ) );
+						__m512i b = _mm512_cvtepu8_epi32( _mm_loadu_si128( (__m128i *)( m2 + k ) ) );
+						__m512i idx = _mm512_or_si512( _mm512_slli_epi32( a, 7 ), b );
+						acc = _mm512_add_epi32( acc, _mm512_i32gather_epi32( idx, dzi, 4 ) );
+					}
+					s0 = _mm512_reduce_add_epi32( acc );
+				}
+#endif
+				for( ; k+3<len; k+=4 )
+				{
+					s0 += dzi[(m1[k  ]<<7)|m2[k  ]];
+					s1 += dzi[(m1[k+1]<<7)|m2[k+1]];
+					s2 += dzi[(m1[k+2]<<7)|m2[k+2]];
+					s3 += dzi[(m1[k+3]<<7)|m2[k+3]];
+				}
+				for( ; k<len; k++ ) s0 += dzi[(m1[k]<<7)|m2[k]];
+				colsum[i*clus2+j] = (double)( (long long)s0 + s1 + s2 + s3 );
+			}
+		}
+	}
+
+	for( i=0; i<clus1; i++ )
+	{
+		unsigned char *m1 = (unsigned char *)seq1[i];
+		for( j=0; j<clus2; j++ )
+		{
+			unsigned char *m2 = (unsigned char *)seq2[j];
+			if( colsum ) tmpscore = colsum[i*clus2+j];
+			else
+			{
+				/* the sums are too large for int32 (or there is no memory): integers in doubles */
+				double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+				for( k=0; k+3<len; k+=4 )
+				{
+					s0 += dz[m1[k  ]*0x100+m2[k  ]];
+					s1 += dz[m1[k+1]*0x100+m2[k+1]];
+					s2 += dz[m1[k+2]*0x100+m2[k+2]];
+					s3 += dz[m1[k+3]*0x100+m2[k+3]];
+				}
+				for( ; k<len; k++ ) s0 += dz[m1[k]*0x100+m2[k]];
+				tmpscore = ( s0 + s1 ) + ( s2 + s3 );
+			}
+
+			n1 = nrun1[i];
+			for( r=0; r<n1; r++ )
+			{
+				c = nxt2[j][run1[i][r].s];
+				if( c <= run1[i][r].e )
+				{
+					s = amino_dis_consweight_multi['-'][m2[c]];
+					tmpscore += (double)penalty + s * (double)( 2 + run1[i][r].e - c );
+				}
+			}
+			n2 = nrun2[j];
+			for( r=0; r<n2; r++ )
+			{
+				c = nxt1[i][run2[j][r].s];
+				if( c <= run2[j][r].e )
+				{
+					s = amino_dis_consweight_multi[m1[c]]['-'];
+					tmpscore += (double)penalty + s * (double)( 2 + run2[j][r].e - c );
+				}
+			}
+			out[i*clus2+j] = tmpscore;
+		}
+	}
+
+	free( nxtbuf ); free( runbuf );
+	free( nxt1 ); free( run1 ); free( nrun1 );
+	free( nxt2 ); free( run2 ); free( nrun2 );
+	free( colsum );
+	return( 1 );
+}
+
+/* Adds the weighted pair scores to *value in the (i,j) order of intergroup_score() and with its
+   statements, so that a compiler rounds (or contracts) the multiply-add here as it does there. */
+static void igs_accumulate( double *pairscore, double *eff1, double *eff2, int clus1, int clus2, double *value )
+{
+	int i, j;
+	double tmpscore, efficient;
+	*value = 0.0;
+	for( i=0; i<clus1; i++ )
+	{
+		for( j=0; j<clus2; j++ )
+		{
+			efficient = eff1[i] * eff2[j];
+			tmpscore = pairscore[i*clus2+j];
+			*value += (double)tmpscore * (double)efficient;
+		}
+	}
+}
+
+/* For MAFFT_SELFCHECK: *value must have the bits that the loop of intergroup_score() gives.
+   While igs_checking is set intergroup_score_fast() declines, so intergroup_score() runs its loop. */
+static TLS int igs_checking = 0;
+
+static void igs_selfcheck( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2, int len,
+                           double *value )
+{
+	double ref;
+	igs_checking = 1;
+	intergroup_score( seq1, seq2, eff1, eff2, clus1, clus2, len, &ref );
+	igs_checking = 0;
+	if( memcmp( value, &ref, sizeof( double ) ) )
+		SELFCHECK_FAIL( "%d x %d rows, len=%d: got=%.17g ref=%.17g", clus1, clus2, len, *value, ref );
+}
+
+/* Called first by intergroup_score().  Returns 1 with *value set, or 0 (nothing done). */
+static int intergroup_score_fast( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2, int len,
+                                  double *value )
+{
+	double *pairscore;
+	if( MAFFT_SELFCHECK && igs_checking ) return( 0 );
+	pairscore = malloc( sizeof( double ) * clus1 * clus2 );
+	if( !pairscore ) return( 0 );
+	if( !igs_pairscores( seq1, seq2, clus1, clus2, len, pairscore ) )
+	{
+		free( pairscore );
+		return( 0 );
+	}
+	igs_accumulate( pairscore, eff1, eff2, clus1, clus2, value );
+	free( pairscore );
+	if( MAFFT_SELFCHECK ) igs_selfcheck( seq1, seq2, eff1, eff2, clus1, clus2, len, value );
+	return( 1 );
+}
+
+/*
+ * Pair-score cache for the iterative refinement (tditeration.c).  A pair's tmpscore depends only
+ * on the two rows, and most refinement steps leave most rows as they were, so nearly all pairs
+ * are scored again and again on identical rows.  Rows are identified by their index in the full
+ * alignment; each keeps a copy of its text and a version number that changes whenever the text
+ * does, and a cached pair score is reused only when it was computed on the current versions of
+ * both rows, so it is the number igs_pairscores() would return now.  The weighted sum is formed
+ * by igs_accumulate() on every call.
+ */
+struct igs_cache
+{
+	int n;
+	int nextver;
+	int *ver;        /* current version of each row, 0 = never seen */
+	char **snap;     /* text of each row at that version */
+	size_t *snapcap;
+	int *pv1, *pv2;  /* versions of rows (lo,hi) a pair was computed on */
+	double *sc;      /* its tmpscore */
+};
+
+/* 1 if all scores are finite and the score of (a,b) is that of (b,a), bit for bit. */
+int scoring_matrix_symmetric( void )
+{
+	int i, j;
+
+	if( !amino_dis_consweight_multi ) return( 0 );
+	for( i=0; i<0x80; i++ )
+	{
+		if( !amino_dis_consweight_multi[i] ) return( 0 );
+		for( j=0; j<=i; j++ )
+		{
+			if( !isfinite( amino_dis_consweight_multi[i][j] ) || !isfinite( amino_dis_consweight_multi[j][i] ) )
+				return( 0 );
+			if( memcmp( &amino_dis_consweight_multi[i][j], &amino_dis_consweight_multi[j][i], sizeof( double ) ) )
+				return( 0 );
+		}
+	}
+	return( 1 );
+}
+
+/* NULL (no cache) if out of memory, or if the scoring matrix is not symmetric: the cache keeps
+   one score per pair of rows, whichever of the two groups each row is in. */
+void *igs_cache_new( int n )
+{
+	struct igs_cache *c;
+
+	if( !scoring_matrix_symmetric() ) return( NULL );
+	c = calloc( 1, sizeof( struct igs_cache ) );
+	if( !c ) return( NULL );
+	c->n = n;
+	c->nextver = 1;
+	c->ver = calloc( n, sizeof( int ) );
+	c->snap = calloc( n, sizeof( char * ) );
+	c->snapcap = calloc( n, sizeof( size_t ) );
+	if( !c->ver || !c->snap || !c->snapcap )
+	{
+		igs_cache_free( c );
+		return( NULL );
+	}
+	return( c );
+}
+
+void igs_cache_free( void *cv )
+{
+	struct igs_cache *c = cv;
+	int i;
+	if( !c ) return;
+	if( c->snap ) for( i=0; i<c->n; i++ ) free( c->snap[i] );
+	free( c->snap ); free( c->snapcap ); free( c->ver ); free( c->pv1 ); free( c->pv2 ); free( c->sc );
+	free( c );
+}
+
+/* 0 if out of memory: the row is left unseen (version 0) and the caller scores uncached. */
+static int igs_cache_sync( struct igs_cache *c, int id, char *row )
+{
+	size_t l;
+	if( c->ver[id] && !strcmp( c->snap[id], row ) ) return( 1 );
+	l = strlen( row ) + 1;
+	if( c->snapcap[id] < l )
+	{
+		free( c->snap[id] );
+		c->snap[id] = malloc( l );
+		c->snapcap[id] = c->snap[id] ? l : 0;
+		if( !c->snap[id] ) { c->ver[id] = 0; return( 0 ); }
+	}
+	memcpy( c->snap[id], row, l );
+	c->ver[id] = c->nextver++;
+	return( 1 );
+}
+
+/* intergroup_score() for seq1[i] = row id1[i], seq2[j] = row id2[j] of one alignment, with the
+   cache cv from igs_cache_new().  Without a cache (NULL), when it would be too large, or when
+   igs_pairscores() declines, this is intergroup_score() itself. */
+void intergroup_score_cached( void *cv, int *id1, int *id2, char **seq1, char **seq2, double *eff1, double *eff2,
+                              int clus1, int clus2, int len, double *value )
+{
+	struct igs_cache *c = cv;
+	int i, j, ni, nj, n = c ? c->n : 0;
+	int *missrow = NULL, *misscol = NULL, *rowlist = NULL, *collist = NULL;
+	char **sub1 = NULL, **sub2 = NULL;
+	double *pairscore = NULL, *block = NULL;
+
+	if( !c || c->nextver > INT_MAX - 2 * n ) goto fallback;
+	if( !c->sc ) /* n*n pair table, allocated on first use; not worth it beyond 32 MB */
+	{
+		if( (double)n * n * ( 2 * sizeof( int ) + sizeof( double ) ) > 32.0 * 1024 * 1024 ) goto fallback;
+		c->pv1 = calloc( (size_t)n * n, sizeof( int ) );
+		c->pv2 = calloc( (size_t)n * n, sizeof( int ) );
+		c->sc = malloc( (size_t)n * n * sizeof( double ) );
+		if( !c->pv1 || !c->pv2 || !c->sc )
+		{
+			free( c->pv1 ); free( c->pv2 ); free( c->sc );
+			c->pv1 = c->pv2 = NULL; c->sc = NULL;
+			goto fallback;
+		}
+	}
+	for( i=0; i<clus1; i++ ) if( id1[i] < 0 || id1[i] >= n ) goto fallback;
+	for( j=0; j<clus2; j++ ) if( id2[j] < 0 || id2[j] >= n ) goto fallback;
+	for( i=0; i<clus1; i++ ) if( !igs_cache_sync( c, id1[i], seq1[i] ) ) goto fallback;
+	for( j=0; j<clus2; j++ ) if( !igs_cache_sync( c, id2[j], seq2[j] ) ) goto fallback;
+
+	pairscore = malloc( sizeof( double ) * clus1 * clus2 );
+	missrow = calloc( clus1, sizeof( int ) );
+	misscol = calloc( clus2, sizeof( int ) );
+	rowlist = malloc( sizeof( int ) * clus1 );
+	collist = malloc( sizeof( int ) * clus2 );
+	sub1 = malloc( sizeof( char * ) * clus1 );
+	sub2 = malloc( sizeof( char * ) * clus2 );
+	if( !pairscore || !missrow || !misscol || !rowlist || !collist || !sub1 || !sub2 ) goto fallback;
+
+	/* look up every pair; count misses per row */
+	for( i=0; i<clus1; i++ ) for( j=0; j<clus2; j++ )
+	{
+		int a = id1[i], b = id2[j], lo = MIN( a, b ), hi = MAX( a, b );
+		size_t x = (size_t)lo * n + hi;
+		if( c->pv1[x] == c->ver[lo] && c->pv2[x] == c->ver[hi] && lo != hi )
+			pairscore[i*clus2+j] = c->sc[x];
+		else
+		{
+			pairscore[i*clus2+j] = NAN;
+			missrow[i]++;
+		}
+	}
+
+	/* Rows missing more than half their pairs are rescored against the whole of seq2;
+	   the remaining misses against just the columns they need. */
+	ni = 0;
+	for( i=0; i<clus1; i++ ) if( missrow[i] * 2 > clus2 ) { rowlist[ni] = i; sub1[ni++] = seq1[i]; }
+	if( ni )
+	{
+		block = malloc( sizeof( double ) * ni * clus2 );
+		if( !block || !igs_pairscores( sub1, seq2, ni, clus2, len, block ) ) goto fallback;
+		for( i=0; i<ni; i++ ) for( j=0; j<clus2; j++ ) pairscore[rowlist[i]*clus2+j] = block[i*clus2+j];
+		free( block ); block = NULL;
+	}
+	ni = 0;
+	for( i=0; i<clus1; i++ ) if( missrow[i] && missrow[i] * 2 <= clus2 )
+	{
+		rowlist[ni] = i; sub1[ni++] = seq1[i];
+		for( j=0; j<clus2; j++ ) if( isnan( pairscore[i*clus2+j] ) ) misscol[j] = 1;
+	}
+	if( ni )
+	{
+		nj = 0;
+		for( j=0; j<clus2; j++ ) if( misscol[j] ) { collist[nj] = j; sub2[nj++] = seq2[j]; }
+		block = malloc( sizeof( double ) * ni * nj );
+		if( !block || !igs_pairscores( sub1, sub2, ni, nj, len, block ) ) goto fallback;
+		for( i=0; i<ni; i++ ) for( j=0; j<nj; j++ ) pairscore[rowlist[i]*clus2+collist[j]] = block[i*nj+j];
+		free( block ); block = NULL;
+	}
+
+	/* store what was computed */
+	for( i=0; i<clus1; i++ ) if( missrow[i] ) for( j=0; j<clus2; j++ )
+	{
+		int a = id1[i], b = id2[j], lo = MIN( a, b ), hi = MAX( a, b );
+		size_t x = (size_t)lo * n + hi;
+		if( lo == hi ) continue;
+		c->sc[x] = pairscore[i*clus2+j];
+		c->pv1[x] = c->ver[lo];
+		c->pv2[x] = c->ver[hi];
+	}
+
+	igs_accumulate( pairscore, eff1, eff2, clus1, clus2, value );
+	if( MAFFT_SELFCHECK ) igs_selfcheck( seq1, seq2, eff1, eff2, clus1, clus2, len, value );
+	free( pairscore ); free( missrow ); free( misscol );
+	free( rowlist ); free( collist ); free( sub1 ); free( sub2 );
+	return;
+
+fallback:
+	free( pairscore ); free( missrow ); free( misscol );
+	free( rowlist ); free( collist ); free( sub1 ); free( sub2 ); free( block );
+	intergroup_score( seq1, seq2, eff1, eff2, clus1, clus2, len, value );
+}
+
 void intergroup_score( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2, int len, double *value )
 {
 	int i, j, k;
@@ -418,6 +1843,7 @@ void intergroup_score( char **seq1, char **seq2, double *eff1, double *eff2, int
 //	totaleff1 = 0.0; for( i=0; i<clus1; i++ ) totaleff1 += eff1[i];
 //	totaleff2 = 0.0; for( i=0; i<clus2; i++ ) totaleff2 += eff2[i];
 
+	if( intergroup_score_fast( seq1, seq2, eff1, eff2, clus1, clus2, len, value ) ) return;
 	*value = 0.0;
 	for( i=0; i<clus1; i++ ) 
 	{
