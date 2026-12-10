@@ -219,7 +219,7 @@ static double Ltracking( double *lasthorizontalw, double *lastverticalw,
  * Every candidate of cell (i,j) comes from row i-1, so a row can be computed several cells at a
  * time.  The fill is chosen by the instruction set the file is compiled for:
  *
- *   x86-64, AVX2 without AVX-512:  Lfill_kb() (in l11_avx2.h);
+ *   x86-64, AVX2 without AVX-512:  lband_try(), then Lfill_kb() (both in l11_avx2.h);
  *                                  Lscore_kb() for L__align11_noalign()
  *   x86-64, AVX-512:               Lfill_kb() with 16 lanes, then Lfill_int()
  *   AArch64:                       Lfill_int() with a NEON or SVE loop
@@ -1344,11 +1344,15 @@ static int kb_isstop( int i, int j )
 /* which fill filled the matrix */
 #define LFILL_INT 1    /* Lfill_int: ijp */
 #define LFILL_KB 2     /* Lfill_kb: the striped rows, read through kb_ijv() */
+#define LFILL_BAND 3   /* lband_try: the striped band rows, read through lband_ijv() */
 
 /* ijp[i][j] as the original fill would have stored it */
 static int lfill_ijv( int fill, int **ijp, int i, int j )
 {
 	int ijv;
+#if defined(L11_AVX2)
+	if( fill == LFILL_BAND ) return( lband_ijv( i, j, localstop ) );
+#endif
 #if defined(LFILL_STRIPED)
 	if( fill == LFILL_KB ) return( kb_ijv( i, j, localstop ) );
 #endif
@@ -1363,6 +1367,9 @@ static int lfill_ijv( int fill, int **ijp, int i, int j )
 /* ijp[i][j] == localstop */
 static int lfill_isstop( int fill, int **ijp, int i, int j )
 {
+#if defined(L11_AVX2)
+	if( fill == LFILL_BAND ) return( lband_isstop( i, j ) );
+#endif
 #if defined(LFILL_STRIPED)
 	if( fill == LFILL_KB ) return( kb_isstop( i, j ) );
 #endif
@@ -1467,8 +1474,11 @@ static int L__align11_int( double **amino_dynamicmtx, double **n_dynamicmtx, dou
 #if defined(L11_AVX2)
 	if( ijp == NULL )
 	{
-		if( Lfill_kb( amino_dynamicmtx, n_dynamicmtx, scoreoffset, seq1[0], seq2[0], lgth1, lgth2,
-		              &maxwm, &endali, &endalj ) )
+		if( lband_try( amino_dynamicmtx, n_dynamicmtx, scoreoffset, seq1[0], seq2[0], lgth1, lgth2,
+		               &maxwm, &endali, &endalj ) )
+			fill = LFILL_BAND;
+		else if( Lfill_kb( amino_dynamicmtx, n_dynamicmtx, scoreoffset, seq1[0], seq2[0], lgth1, lgth2,
+		                   &maxwm, &endali, &endalj ) )
 			fill = LFILL_KB;
 	}
 	else
@@ -1604,11 +1614,18 @@ double L__align11( double **n_dynamicmtx, double scoreoffset, char **seq1, char 
 
 	if( MAFFT_SELFCHECK && seq1 && !trywarp && !l11_selfcheck_run )
 		return( l11_selfcheck( n_dynamicmtx, scoreoffset, seq1, seq2, alloclen, off1pt, off2pt ) );
+#if defined(L11_AVX2)
+	if( MAFFT_SELFCHECK && seq1 && l11_selfcheck_run == 2 && !lband_selfcheck_run )
+		return( lband_selfcheck( n_dynamicmtx, scoreoffset, seq1, seq2, alloclen, off1pt, off2pt ) );
+#endif
 
 	if( seq1 == NULL )
 	{
 #if defined(LFILL_STRIPED)
 		kb_release();
+#endif
+#if defined(L11_AVX2)
+		lband_release();
 #endif
 		if( orlgth1 > 0 && orlgth2 > 0 )
 		{
@@ -1727,8 +1744,8 @@ double L__align11( double **n_dynamicmtx, double scoreoffset, char **seq1, char 
 	mseq2[0] = mseq[1];
 
 #if defined(L11_AVX2)
-	/* The striped fill keeps its own traceback, so it is tried before ijp and the other work
-	   areas are allocated. */
+	/* The banded and the striped fill keep their own traceback, so they are tried before ijp
+	   and the other work areas are allocated. */
 	if( !trywarp && L__align11_int( amino_dynamicmtx, n_dynamicmtx, scoreoffset, seq1, seq2, mseq1, mseq2,
 	                                NULL, alloclen, off1pt, off2pt, &maxwm ) )
 		return( maxwm );
