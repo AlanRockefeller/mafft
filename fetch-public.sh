@@ -9,20 +9,24 @@
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "${1:-sequences}" && cd "${1:-sequences}" || exit 2
 E=https://eutils.ncbi.nlm.nih.gov/entrez/eutils
+get() { # curl arguments; an HTTP error is retried (both servers limit the request rate) and never saved as data
+  curl -sS -f --retry 6 --retry-delay 5 -A curl "$@" || { echo "download failed: $*" >&2; exit 2; }
+}
 its() { # name, search term, number of sequences (taken in order of accession)
-  curl -s --max-time 60 -A curl "$E/esearch.fcgi?db=nuccore&term=$2&retmax=$3&retmode=json&sort=accession" -o $1.ids.json
+  get --max-time 60 "$E/esearch.fcgi?db=nuccore&term=$2&retmax=$3&retmode=json&sort=accession" -o $1.ids.json
   : > $1.fasta
   for i in $(seq 0 500 $(($3 - 1))); do # at most 500 in one request
     ids=$(python3 -I -c "import json,sys; print(','.join(json.load(open(sys.argv[1]))['esearchresult']['idlist'][int(sys.argv[2]):int(sys.argv[2])+500]))" $1.ids.json $i)
     [ -n "$ids" ] || break
     sleep 1
-    curl -s --max-time 180 -A curl -d "db=nuccore&rettype=fasta&retmode=text&id=$ids" "$E/efetch.fcgi" >> $1.fasta
+    get --max-time 180 -d "db=nuccore&rettype=fasta&retmode=text&id=$ids" "$E/efetch.fcgi" >> $1.fasta
   done
   sleep 1
   rm -f $1.ids.json
 }
 prot() { # name, UniProt query
-  curl -s --max-time 120 -A curl "https://rest.uniprot.org/uniprotkb/stream?query=$2&format=fasta" -o $1.fasta
+  get --max-time 120 "https://rest.uniprot.org/uniprotkb/stream?query=$2&format=fasta" -o $1.fasta
+  sleep 2
 }
 its its-amanita     "Amanita%5BOrganism%5D+AND+PRJNA177353%5BBioProject%5D" 300
 its its-russula     "Russula%5BOrganism%5D+AND+PRJNA177353%5BBioProject%5D" 300
