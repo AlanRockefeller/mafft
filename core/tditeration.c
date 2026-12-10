@@ -57,7 +57,206 @@ typedef struct _threadarg
 	pthread_mutex_t *mutex;
 	pthread_cond_t *collection_end;
 	pthread_cond_t *collection_start;
+	struct reject_memo *memo;
+	int ordered;
+	int *orderedabortpt;
+	pthread_cond_t *commit_turn;
 } threadarg_t;
+
+/*
+ * Two additions to the multithread refinement in athread().  Both rest on one property of a
+ * refinement attempt, that is, of the realignment of the two groups separated by one branch:
+ *
+ *   In the configuration tested by refinement_attempt_reproducible(), the outcome of an
+ *   attempt (the new alignment, its score, and the score of the alignment it started from)
+ *   depends only on the branch and on the alignment the attempt started from.
+ *
+ * This holds because an attempt builds again everything it reads.  The two groups and the
+ * sequence weights are computed from the tree, which is fixed (distFromABranch,
+ * OneClusterAndTheOther_fast, weightFromABranch, fastconjuction_noname).  Every row of the
+ * alignment is copied from the master copy.  msshrinklocalhom_fast_half sets every pointer
+ * into the local homology table that is used, and the table does not change.
+ * part_imp_match_init_strict clears and refills the importance matrix.  Falign_localhom copies
+ * each block and builds its gap maps, its profiles and the initial rows and columns of the DP
+ * matrices before they are read.  The pair scores kept by intergroup_score_cached are reused
+ * only for unchanged rows, and they do not depend on which of the two rows is in the first
+ * group because the scoring matrix is symmetric.  Nothing depends on the thread that runs
+ * the attempt, on the number of the generation, or on random numbers: with randomseed == 0
+ * the order of the branches is fixed, and cut == 0.
+ * One exception is known.  For a block of fewer than two columns partA__align can read
+ * entries of its work areas that were set by an earlier call.  Falign_localhom reports such
+ * a call in falign_localhom_reproducible, and the attempt is then not treated as
+ * reproducible.
+ * The property was established, by reading the code and by comparing runs, only for the
+ * configuration tested in refinement_attempt_reproducible().  It is the one that L-INS-i,
+ * G-INS-i and E-INS-i use for nucleotide sequences.  In all other cases the original code
+ * runs unchanged.
+ *
+ * 1. A rejected attempt is not repeated (struct reject_memo).
+ *    A rejected attempt leaves the alignment as it was and records only a score.  As long as
+ *    no attempt has been accepted since, another attempt on the same branch starts from the
+ *    same alignment, so it would compute the same result, be rejected again and record the
+ *    same score.  It is skipped, the stored score is recorded, and the bookkeeping that
+ *    follows an attempt (score history, convergence tests, counters) runs as usual.
+ *    An attempt is skipped only if all the remaining attempts of the generation can be
+ *    skipped too and no attempt of the generation has been accepted.  The generation then
+ *    ends without a gain and the refinement stops, so no attempt is computed after a skipped
+ *    one, and it does not matter what the skipped attempts would have left in the work areas.
+ *    In effect, the last generation is computed only up to the branch at which the generation
+ *    before it accepted an attempt for the last time.
+ *
+ * 2. With several workers, attempts take effect in the order of the branches
+ *    (MAFFT_ORDERED_REFINE).
+ *    In the original code each worker takes the next branch and accepts its result as soon as
+ *    it has finished, so the final alignment depends on the timing of the threads.  Here a
+ *    worker still takes the next branch and starts at once, from a copy of the master
+ *    alignment.  But it evaluates its result, and accepts or rejects it, only when the
+ *    attempts on all earlier branches of the generation are complete (ordered_turn).  If one
+ *    of those was accepted after the copy was made, the worker first computes again from the
+ *    new master alignment, which no other worker can change before this one has finished.
+ *    Every attempt is therefore evaluated on the alignment that a single worker would have
+ *    at that point, and by the property above the result is the alignment of --thread 1.
+ *    Gains are recorded in gainlist[1] and tscorelist[1], where the single worker records
+ *    them, so that thread 0 takes the same decisions at the end of a generation.
+ *    If the attempt to be evaluated is not reproducible, all threads stop and the refinement
+ *    is run again from its input with one worker (ordered_abort).
+ *    With -DMAFFT_ORDERED_REFINE=0 the workers behave as in the original code.
+ */
+#ifndef MAFFT_ORDERED_REFINE
+#define MAFFT_ORDERED_REFINE 1
+#endif
+
+static int refinement_attempt_reproducible( int njob, int ntarget, int nkozo )
+{
+	return( njob >= 3 && parallelizationstrategy == BAATARI2 && randomseed == 0 && cut == 0.0 && dorp == 'd' &&
+		utree && constraint == 2 && use_fft && alg == 'A' && score_check == 1 &&
+		kobetsubunkatsu == 1 && outgap == 1 && !trywarp &&
+		!rnakozo && !nkozo && RNAscoremtx != 'r' && specificityconsideration == 0.0 && ntarget == njob &&
+		!scoreout && !FULLSCORE && !DEBUG && !RECORD && scoring_matrix_symmetric() );
+}
+
+/* Shared by the workers; used only with the mutex held. */
+struct reject_memo
+{
+	char *rejected;  /* rejected[b]: the last attempt on branch b was rejected, and none accepted since */
+	double *score;   /* score[b]: the score that attempt recorded */
+	int tailchecked; /* tailok has been computed since the last accepted attempt */
+	int tailok;      /* see reject_memo_lookup() */
+};
+
+static void reject_memo_free( struct reject_memo *memo )
+{
+	if( !memo ) return;
+	free( memo->rejected );
+	free( memo->score );
+	free( memo );
+}
+
+/* Returns NULL if there is no memory; the attempts are then all computed. */
+static struct reject_memo *reject_memo_new( int nbranch )
+{
+	struct reject_memo *memo = calloc( 1, sizeof( struct reject_memo ) );
+
+	if( !memo ) return( NULL );
+	memo->rejected = calloc( nbranch, sizeof( char ) );
+	memo->score = calloc( nbranch, sizeof( double ) );
+	if( !memo->rejected || !memo->score )
+	{
+		reject_memo_free( memo );
+		return( NULL );
+	}
+	return( memo );
+}
+
+/* An attempt has been accepted: the alignment has changed, and nothing stored is valid. */
+static void reject_memo_clear( struct reject_memo *memo, int nbranch )
+{
+	memset( memo->rejected, 0, nbranch );
+	memo->tailchecked = 0;
+	memo->tailok = 0;
+}
+
+/* The attempt on 'branch' has been rejected with 'score'. */
+static void reject_memo_store( struct reject_memo *memo, int branch, double score, int reproducible )
+{
+	if( reproducible && isfinite( score ) )
+	{
+		memo->score[branch] = score;
+		memo->rejected[branch] = 1;
+	}
+	else
+		memo->rejected[branch] = 0;
+}
+
+/* Returns 1, and the stored score in *score, if the attempt on branchtable[pos] can be skipped.
+   pos is its position in the order of the branches, and basegain is the gain of the generation
+   so far.  The test of the branches after pos is made once after each accepted attempt; if it
+   fails, no attempt is skipped until another attempt has been accepted. */
+static int reject_memo_lookup( struct reject_memo *memo, int *branchtable, int nbranch, int pos, double basegain, double *score )
+{
+	int i;
+
+	if( !memo->rejected[branchtable[pos]] ) return( 0 );
+	if( !memo->tailchecked )
+	{
+		memo->tailchecked = 1;
+		memo->tailok = ( basegain == 0.0 );
+		for( i=pos+1; memo->tailok && i<nbranch; i++ )
+			if( !memo->rejected[branchtable[i]] ) memo->tailok = 0;
+	}
+	*score = memo->score[branchtable[pos]];
+	return( memo->tailok );
+}
+
+/* Waits until the attempts on all earlier branches of the generation are complete; mypos is
+   the position of the caller's attempt in the order of the branches, and ndone counts the
+   completed attempts.  Returns -1 after ordered_abort(); 1 if an attempt has been accepted
+   since the subgeneration was subgenerationatfirst, that is, since the caller copied the
+   master alignment, so that its attempt has to be computed again; 0 if the attempt can be
+   evaluated.  After a return of 0 or 1 only the caller can change the master alignment, until
+   it increments ndone. */
+static int ordered_turn( threadarg_t *targ, int mypos, int subgenerationatfirst )
+{
+	int r;
+	pthread_mutex_lock( targ->mutex );
+	while( *targ->ndonept != mypos && !*targ->orderedabortpt )
+		pthread_cond_wait( targ->commit_turn, targ->mutex );
+	if( *targ->orderedabortpt ) r = -1;
+	else r = ( *targ->subgenerationpt != subgenerationatfirst );
+	pthread_mutex_unlock( targ->mutex );
+	return( r );
+}
+
+/* Makes every thread return; TreeDependentIteration() then starts again with one worker. */
+static void ordered_abort( threadarg_t *targ )
+{
+	pthread_mutex_lock( targ->mutex );
+	*targ->orderedabortpt = 1;
+	*targ->collectingpt = -1;
+	pthread_cond_broadcast( targ->commit_turn );
+	pthread_cond_broadcast( targ->collection_end );
+	pthread_cond_signal( targ->collection_start );
+	pthread_mutex_unlock( targ->mutex );
+}
+
+#ifdef MAFFT_ORDERED_TEST
+/* For tests of the ordered workers only; not defined in a normal build.  Random delays change
+   which worker computes, waits for or recomputes each attempt.  With MAFFT_ORDERED_TEST_UNSAFE=n
+   in the environment the nth evaluated attempt is treated as not reproducible, which forces
+   the restart with one worker.  The counter is used only by the worker whose turn it is. */
+static void ordered_test_jitter( unsigned *state )
+{
+	volatile unsigned spin;
+	*state = *state * 1103515245u + 12345u;
+	for( spin = 0; spin < ( ( *state >> 16 ) % 3000 ) * 1000u; spin++ ) ;
+}
+static int ordered_test_unsafe( void )
+{
+	static int commits = 0;
+	char *env = getenv( "MAFFT_ORDERED_TEST_UNSAFE" );
+	return( env && ++commits == atoi( env ) );
+}
+#endif
 #endif
 
 #if 1
@@ -410,6 +609,19 @@ static void *athread( void *arg )
 	double **eff1s, **eff2s; 
 	void *igscache; /* pair scores kept from one attempt to the next, see intergroup_score_cached() */
 	int **whichmtx;
+	struct reject_memo *memo = targ->memo;
+	const int ordered = targ->ordered;
+	const int gainslot = ordered ? 1 : thread_no;
+	int *orderedabortpt = targ->orderedabortpt;
+	int mypos = 0; /* position of the current attempt in the order of the branches */
+	int memohit, memohitsubgeneration;
+	double memoscore = 0.0;
+	int reproducible = 1;
+	int accepted;
+	int turn;
+#ifdef MAFFT_ORDERED_TEST
+	unsigned ordered_test_state = 2654435761u * (unsigned)( thread_no + 1 );
+#endif
 
 
 	locnjob = njob;
@@ -555,8 +767,13 @@ static void *athread( void *arg )
 			}
 
 			pthread_mutex_lock( targ->mutex );
-			while( *ndonept < nbranch )
+			while( *ndonept < nbranch && !*orderedabortpt )
 				pthread_cond_wait( targ->collection_start, targ->mutex );
+			if( *orderedabortpt )
+			{
+				pthread_mutex_unlock( targ->mutex );
+				break;
+			}
 			pthread_mutex_unlock( targ->mutex );
 //			fprintf( stderr, "Thread 0 got a signal, *collectionpt = %d\n", *collectingpt );
 
@@ -644,7 +861,7 @@ static void *athread( void *arg )
 			pthread_mutex_unlock( targ->mutex );
 		}
 		pthread_mutex_lock( targ->mutex );
-		fprintf( stderr, "\nReached %d\n", maxiter );
+		if( !*orderedabortpt ) fprintf( stderr, "\nReached %d\n", maxiter );
 		*collectingpt = -1;
 		pthread_cond_broadcast( targ->collection_end );
 		pthread_mutex_unlock( targ->mutex );
@@ -738,9 +955,12 @@ static void *athread( void *arg )
 
 
 			branchpos = myjob;
+			mypos = *jobposintpt;
 			(*jobposintpt)++;
 			iterate = *generationofmastercopypt;
 			(*ntrypt)++;
+			memohit = memo && reject_memo_lookup( memo, branchtable, nbranch, mypos, *basegainpt, &memoscore );
+			memohitsubgeneration = *subgenerationpt;
 			pthread_mutex_unlock( targ->mutex );
 
 //			fprintf( stderr, "\n IRANAI IRANAI *jobposintpt=%d, nbranch = %d\n", *jobposintpt, nbranch );
@@ -755,6 +975,20 @@ static void *athread( void *arg )
 #endif
 
 //			for( i=0; i<2; i++ ) for( j=0; j<locnjob; j++ ) pair[i][j] = 0;
+			accepted = 0;
+			if( memohit )
+			{
+				/* An ordered worker has looked up the memo before its turn.  If an earlier
+				   attempt has been accepted since, this attempt has to be computed. */
+				turn = ordered ? ordered_turn( targ, mypos, memohitsubgeneration ) : 0;
+				if( turn < 0 ) continue;
+				if( turn == 0 )
+				{
+					tscore = memoscore;
+					fprintf( stderr, "%03d-%04d-%d (thread %4d) cached-rejection\r", iterate+1, *ndonept, k, thread_no );
+					goto attemptdone;
+				}
+			}
 			distFromABranch( locnjob, distarr, stopol, topol, len, l, k ); // ato de idou
 			OneClusterAndTheOther_fast( locnjob, memlist[0], memlist[1], &s1, &s2, pairbuf, topol, l, k, smalldistmtx, distmtx, distarr );
 
@@ -808,11 +1042,20 @@ static void *athread( void *arg )
 			}
 
 			yarinaoshi:
+#ifdef MAFFT_ORDERED_TEST
+			if( ordered ) ordered_test_jitter( &ordered_test_state );
+#endif
 
 			pthread_mutex_lock( targ->mutex );
+			if( *orderedabortpt )
+			{
+				pthread_mutex_unlock( targ->mutex );
+				continue;
+			}
 			for( i=0; i<locnjob; i++ ) strcpy( localcopy[i], mastercopy[i] );
 			subgenerationatfirst = *subgenerationpt;
 			pthread_mutex_unlock( targ->mutex );
+			reproducible = 1;
 			length = strlen( localcopy[0] );
 
 			if( nkozo )
@@ -1010,7 +1253,10 @@ static void *athread( void *arg )
 							D__align( n_dis_consweight_multi, mseq1, mseq2, effarr1, effarr2, clus1, clus2, alloclen, constraint, &impmatchdouble, NULL, NULL, NULL, NULL, subgenerationpt, subgenerationatfirst, &chudanres, 1, 1 );
 						
 						else
+						{
 							Falign_localhom( whichmtx, scoringmatrices, n_dis_consweight_multi, mseq1, mseq2, effarr1, effarr2, eff1s, eff2s, clus1, clus2, alloclen, constraint, &impmatchdouble, gapmap1, gapmap2, subgenerationpt, subgenerationatfirst, &chudanres );
+							reproducible = falign_localhom_reproducible;
+						}
 //						fprintf( stderr, "##### impmatch = %f\n", impmatch );
 						if( chudanres && parallelizationstrategy == BAATARI2 )
 						{
@@ -1061,6 +1307,23 @@ static void *athread( void *arg )
 				}
 #endif
 							
+				if( ordered )
+				{
+#ifdef MAFFT_ORDERED_TEST
+					ordered_test_jitter( &ordered_test_state );
+#endif
+					turn = ordered_turn( targ, mypos, subgenerationatfirst );
+					if( turn < 0 ) continue;
+					if( turn > 0 ) goto yarinaoshi;
+#ifdef MAFFT_ORDERED_TEST
+					if( ordered_test_unsafe() ) reproducible = 0;
+#endif
+					if( !reproducible )
+					{
+						ordered_abort( targ );
+						continue;
+					}
+				}
 				identity = !strcmp( localcopy[s1], mastercopy[s1] );
 				identity *= !strcmp( localcopy[s2], mastercopy[s2] );
 				fprintf( stderr, "%03d-%04d-%d (thread %4d) identical     \r", iterate+1, *ndonept, k, thread_no );
@@ -1068,6 +1331,12 @@ static void *athread( void *arg )
 			}
 			else
 			{
+				if( ordered )
+				{
+					turn = ordered_turn( targ, mypos, subgenerationatfirst );
+					if( turn < 0 ) continue;
+					if( turn > 0 ) goto yarinaoshi;
+				}
 				identity = 1;
 				fprintf( stderr, "%03d-%04d-%d (thread %4d) skip     \r", iterate+1, *ndonept, k, thread_no );
 			}
@@ -1173,7 +1442,9 @@ static void *athread( void *arg )
 						pthread_mutex_lock( targ->mutex );
 						for( i=0; i<locnjob; i++ ) strcpy( mastercopy[i], localcopy[i] );
 						*subgenerationpt += 1;
-						gainlist[thread_no] = *basegainpt + gain;
+						accepted = 1;
+						if( memo ) reject_memo_clear( memo, nbranch );
+						gainlist[gainslot] = *basegainpt + gain;
 						*basegainpt += gain;
 
 						if( scoreout )
@@ -1186,7 +1457,7 @@ static void *athread( void *arg )
 						}
 
 						pthread_mutex_unlock( targ->mutex );
-						tscorelist[thread_no] = tscore;
+						tscorelist[gainslot] = tscore;
 					}
 #if 0
 					fprintf( stderr, "tscore =  %f   mscore = %f  accepted.\n", tscore, mscore );
@@ -1218,6 +1489,13 @@ static void *athread( void *arg )
 #endif
 
 
+			if( memo && !accepted )
+			{
+				pthread_mutex_lock( targ->mutex );
+				reject_memo_store( memo, branchpos, tscore, reproducible );
+				pthread_mutex_unlock( targ->mutex );
+			}
+			attemptdone:
 			converged2 = 0;
 			for( ii=iterate-2; ii>=0; ii-=1 ) 
 			{
@@ -1241,6 +1519,7 @@ static void *athread( void *arg )
 
 			pthread_mutex_lock( targ->mutex );
 			(*ndonept)++;
+			if( ordered ) pthread_cond_broadcast( targ->commit_turn );
 //			fprintf( stderr, "*ndonept = %d, nbranch = %d (thread %d) iterate=%d\n", *ndonept, nbranch, thread_no, iterate );
 			generationofinput[branchpos] = iterate;
 			if( *ndonept == nbranch )
@@ -1458,16 +1737,31 @@ int TreeDependentIteration( int locnjob, char **name, int nlen[M],
 		int *branchtable;
 		double **tscorehistory_detail;
 		int finish;
+		int reproducible, ordered, orderedabort;
+		pthread_cond_t commit_turn;
+		char **orderedinput = NULL;
+		struct reject_memo *memo;
 
 		nwa = nthread + 1;
 		nbranch = (njob-1) * 2 - 1;
 		maxiter = niter;
+
+		reproducible = refinement_attempt_reproducible( njob, ntarget, nkozo );
+		ordered = MAFFT_ORDERED_REFINE && reproducible && nwa > 2;
+		if( ordered )
+		{
+			/* kept for the case that the refinement has to start again with one worker */
+			orderedinput = AllocateCharMtx( locnjob, alloclen );
+			for( i=0; i<locnjob; i++ ) strcpy( orderedinput[i], bseq[i] );
+			fprintf( stderr, "Ordered refinement: %d workers commit in one-worker order.\n", nwa-1 );
+		}
 
 		targ = calloc( nwa, sizeof( threadarg_t ) );
 		handle = calloc( nwa, sizeof( pthread_t ) );
 		pthread_mutex_init( &mutex, NULL );
 		pthread_cond_init( &collection_end, NULL );
 		pthread_cond_init( &collection_start, NULL );
+		pthread_cond_init( &commit_turn, NULL );
 
 		gainlist = calloc( nwa, sizeof( double ) );
 		tscorelist = calloc( nwa, sizeof( double ) );
@@ -1478,10 +1772,18 @@ int TreeDependentIteration( int locnjob, char **name, int nlen[M],
 		for( i=0; i<nbranch; i++ ) branchtable[i] = i;
 		tscorehistory_detail = AllocateFloatMtx( maxiter, nbranch );
 
+		startworkers:
+		/* the memo needs the order of one worker: one worker, or ordered workers */
+		memo = ( reproducible && ( nwa == 2 || ordered ) ) ? reject_memo_new( nbranch ) : NULL;
+		orderedabort = 0;
 		collecting = 1;
 
 		for( i=0; i<nwa; i++ )
 		{
+			targ[i].memo = memo;
+			targ[i].ordered = ordered;
+			targ[i].orderedabortpt = &orderedabort;
+			targ[i].commit_turn = &commit_turn;
 			targ[i].thread_no = i;
 			targ[i].njob = njob;
 			targ[i].nbranch = nbranch;
@@ -1525,9 +1827,21 @@ int TreeDependentIteration( int locnjob, char **name, int nlen[M],
 			pthread_join( handle[i], NULL );
 		}
 
+		reject_memo_free( memo );
+		if( orderedabort )
+		{
+			fprintf( stderr, "\nOrdered refinement: rerunning with one worker.\n" );
+			for( i=0; i<locnjob; i++ ) strcpy( bseq[i], orderedinput[i] );
+			ordered = 0;
+			nwa = 2;
+			goto startworkers;
+		}
+		if( orderedinput ) FreeCharMtx( orderedinput );
+
 		pthread_mutex_destroy( &mutex );
 		pthread_cond_destroy( &collection_end );
 		pthread_cond_destroy( &collection_start );
+		pthread_cond_destroy( &commit_turn );
 
 		free( targ );
 		free( handle );

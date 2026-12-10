@@ -408,6 +408,7 @@ extern TLS int commonAlloc2;
 extern TLS int **commonIP;
 extern TLS mafft_ar_profile_cache mafft_ar_cache;
 extern TLS int **commonJP;
+extern TLS int falign_localhom_reproducible; /* Falign_localhom.c */
 extern int nthread;
 extern int nthreadreadlh;
 extern int nthreadpair;

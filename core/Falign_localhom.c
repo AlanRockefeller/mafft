@@ -1,5 +1,12 @@
 #include "mltaln.h"
 
+/* Set by every call of Falign_localhom() for the calling thread: 1 if the result of the call
+   depends on its arguments only, 0 if the call may also have used values left in work areas by
+   an earlier call on the same thread (a block of fewer than two columns, see below), or was
+   interrupted.  tditeration.c reads it to decide whether a refinement attempt can be repeated
+   with the same result.  It does not change what is computed here. */
+TLS int falign_localhom_reproducible = 0;
+
 //static FILE *fftfp;
 static TLS int n20or4or2;
 
@@ -268,6 +275,7 @@ double Falign_localhom( int **whichmtx, double ***scoringmatrices, double **n_dy
 		return( 0.0 );
 	}
 
+	falign_localhom_reproducible = 1;
 	len1 = strlen( seq1[0] );
 	len2 = strlen( seq2[0] );
 	nlentmp = MAX( len1, len2 );
@@ -810,6 +818,12 @@ system( "less seqVec2 < /dev/tty > /dev/tty" );
 				totalscore += Aalign( tmpres1, tmpres2, eff1, eff2, clus1, clus2, alloclen );
 				break;
 			case( 'A' ):
+				/* For an empty block partA__align() can return without setting impmatch, and
+				   for a block of one column it reads gap-count entries that it has not set
+				   in this call.  Such a block is aligned as before; the call is only
+				   reported as not reproducible. */
+				if( !tmpres1[0][0] || !tmpres1[0][1] || !tmpres2[0][0] || !tmpres2[0][1] )
+					falign_localhom_reproducible = 0;
 				if( scoringmatrices ) // called by tditeration.c 
 				{
 					totalscore += partA__align_variousdist( whichmtx, scoringmatrices, NULL, tmpres1, tmpres2, eff1, eff2, eff1s, eff2s, clus1, clus2, alloclen, constraint, &impmatch, cut1[i], cut1[i+1]-1, cut2[i], cut2[i+1]-1, gapmap1, gapmap2, sgap1, sgap2, egap1, egap2, chudanpt, chudanref, chudanres );
@@ -830,6 +844,8 @@ system( "less seqVec2 < /dev/tty > /dev/tty" );
 		if( chudanres && *chudanres )
 		{
 //			fprintf( stderr, "\n\n## CHUUDAN!!! at Falign_localhom\n" );
+			falign_localhom_reproducible = 0;
+			mafft_ar_cache.armed = 0;
 			return( -1.0 );
 		}
 #endif
