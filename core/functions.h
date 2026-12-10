@@ -290,6 +290,7 @@ extern void getdiaminofreq_x( double *freq, int clus, char **seq, double *eff, i
 extern void new_FinalGapCount_zure( double *fgcp, int clus, char **seq, double *eff, int len, char *s, char *e );
 extern void new_FinalGapCount( double *fgcp, int clus, char **seq, double *eff, int len, char *g );
 extern void new_OpeningGapCount( double *ogcp, int clus, char **seq, double *eff, int len, char *g );
+extern void new_OpenFinalGapCount( double *ogcp, double *fgcp, int clus, char **seq, double *eff, int len, char *sgappat, char *egappat );
 extern void new_OpeningGapCount_zure( double *ogcp, int clus, char **seq, double *eff, int len, char *s, char *e );
 extern void getGapPattern( double *fgcp, int clus, char **seq, double *eff, int len, char *g );
 extern void getgapfreq( double *freq, int clus, char **seq, double *eff, int len );

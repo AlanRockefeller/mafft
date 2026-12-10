@@ -10595,11 +10595,88 @@ printf( "\n" );
 */
 }
 
+/*
+ * commongappick_record() row by row.  The original moves the kept columns (those in which some
+ * row has no gap, and the column of the terminating NULs) to the left one column at a time,
+ * across all rows.  Here the kept columns are found first, with one pass along each row, and
+ * then every row is moved by itself, one run of consecutive kept columns at a time.  map[] and
+ * every byte of every row are the same.  Returns 0 (nothing done) only while a self-check runs
+ * the original.
+ */
+static TLS int commongappick_checking = 0;
+
+static int commongappick_record_rows( int nseq, char **seq, int *map )
+{
+	int i, j, count, nr, r, out;
+	int len = strlen( seq[0] );
+	int *rs, *rl;
+	char *keep, *s;
+	char **copy = NULL;
+
+	if( MAFFT_SELFCHECK && commongappick_checking ) return( 0 );
+	if( MAFFT_SELFCHECK )
+	{
+		copy = AllocateCharMtx( nseq, len+1 );
+		for( j=0; j<nseq; j++ ) memcpy( copy[j], seq[j], len+1 );
+	}
+
+	keep = calloc( len+1, 1 );
+	if( !keep ) ErrorExit( "Cannot allocate memory." );
+	keep[len] = 1; /* the terminating NUL is never '-' */
+	for( j=0; j<nseq; j++ )
+	{
+		s = seq[j];
+		for( i=0; i<len; i++ ) keep[i] |= ( s[i] != '-' );
+	}
+	for( i=0, count=0; i<=len; i++ ) if( keep[i] ) map[count++] = i;
+	/* s[i] = s[map[i]] for ascending i, one run of kept columns at a time: map[] is increasing and
+	   map[i] >= i, so each run is a forward in-place move; nothing moves when no column is dropped. */
+	if( count < len + 1 )
+	{
+		rs = malloc( sizeof( int ) * ( count + 1 ) );
+		rl = malloc( sizeof( int ) * ( count + 1 ) );
+		if( !rs || !rl ) ErrorExit( "Cannot allocate memory." );
+		nr = 0;
+		for( i=0; i<count; i++ )
+		{
+			if( nr && map[i] == rs[nr-1] + rl[nr-1] ) rl[nr-1]++;
+			else { rs[nr] = map[i]; rl[nr] = 1; nr++; }
+		}
+		for( j=0; j<nseq; j++ )
+		{
+			s = seq[j];
+			out = 0;
+			for( r=0; r<nr; r++ )
+			{
+				if( rs[r] != out ) memmove( s + out, s + rs[r], rl[r] );
+				out += rl[r];
+			}
+		}
+		free( rs ); free( rl );
+	}
+	free( keep );
+
+	if( MAFFT_SELFCHECK )
+	{
+		int *refmap = AllocateIntVec( len+1 );
+		commongappick_checking = 1;
+		commongappick_record( nseq, copy, refmap );
+		commongappick_checking = 0;
+		if( memcmp( map, refmap, sizeof( int ) * count ) ) SELFCHECK_FAIL( "map differs" );
+		for( j=0; j<nseq; j++ )
+			if( memcmp( seq[j], copy[j], len+1 ) ) SELFCHECK_FAIL( "row %d differs", j );
+		free( refmap );
+		FreeCharMtx( copy );
+	}
+	return( 1 );
+}
+
 void commongappick_record( int nseq, char **seq, int *map )
 {
 	int i, j, count;
 	int len = strlen( seq[0] );
 
+	if( commongappick_record_rows( nseq, seq, map ) ) return;
 
 	for( i=0, count=0; i<=len; i++ ) 
 	{
@@ -12554,6 +12631,176 @@ void getkyokaigap( char *g, char **s, int pos, int n )
 //	reporterr(       "bk = %s\n", bk );
 }
 
+/*
+ * The gap counts below from the gap runs of each row, instead of column by column.
+ *
+ * gapruns() returns the number of gap runs of s[0..len-1] and their columns [st[r], en[r]), en
+ * exclusive.  The run boundaries are found a block of bytes at a time (mafft_bm_eq): integer
+ * compares only, so the runs are the same in every build.
+ *
+ * new_OpeningGapCount(), new_FinalGapCount() and gapcountf() add eff[j] of row j to an element
+ * of their output only at the columns where a gap run of row j starts, ends or lies.  The
+ * functions here visit just those columns, the rows in the same ascending order, so every
+ * element receives the same additions in the same order, starting from +0.0, and has the same
+ * bits.  Each is called first by the function it stands for and returns 0 (nothing done) only
+ * while a self-check runs the original loops.
+ */
+static int gapruns( char *s, int len, int *st, int *en )
+{
+	int i = 0, n = 0, in = 0;
+#if defined(MAFFT_BM_BYTES)
+	for( ; i+MAFFT_BM_BYTES<=len; i+=MAFFT_BM_BYTES )
+	{
+		unsigned long long g = mafft_bm_eq( (unsigned char *)s + i, '-' );
+		/* t: the bytes k with g[k] != g[k-1] */
+		unsigned long long t = ( g ^ ( ( g << MAFFT_BM_BITS ) | (unsigned long long)in ) ) & MAFFT_BM_ALL;
+		for( ; t; t &= t - 1 )
+		{
+			if( in ) en[n++] = i + MAFFT_BM_INDEX( t ); else st[n] = i + MAFFT_BM_INDEX( t );
+			in = !in;
+		}
+	}
+#endif
+	for( ; i<len; i++ )
+	{
+		int g = ( s[i] == '-' );
+		if( g != in )
+		{
+			if( in ) en[n++] = i; else st[n] = i;
+			in = g;
+		}
+	}
+	if( in ) en[n++] = len;
+	return( n );
+}
+
+/* the two arrays for gapruns(), len + 2 ints each, of this thread */
+static int *gapruns_buf( int len )
+{
+	static TLS int *buf = NULL;
+	static TLS int size = 0;
+	if( size < len + 2 )
+	{
+		free( buf );
+		size = len + 2;
+		buf = malloc( sizeof( int ) * 2 * size );
+		if( !buf ) ErrorExit( "Cannot allocate memory." );
+	}
+	return( buf );
+}
+
+/* For MAFFT_SELFCHECK: ogcp, fgcp (NULL: not checked) must have the bits that the loops of
+   new_OpeningGapCount() and new_FinalGapCount() give.  fgcp[len], to which new_FinalGapCount()
+   adds without setting it first, is not compared. */
+static TLS int gapruns_checking = 0;
+
+static void gapruns_selfcheck( double *ogcp, double *fgcp, int clus, char **seq, double *eff, int len,
+                               char *sgappat, char *egappat )
+{
+	double *ref = malloc( sizeof( double ) * (size_t)( len + 2 ) );
+	if( !ref ) ErrorExit( "Cannot allocate check buffer." );
+	gapruns_checking = 1;
+	if( ogcp )
+	{
+		new_OpeningGapCount( ref, clus, seq, eff, len, sgappat );
+		if( len > 0 && memcmp( ogcp, ref, sizeof( double ) * (size_t)len ) )
+			SELFCHECK_FAIL( "opening gap counts differ (len=%d clus=%d)", len, clus );
+	}
+	if( fgcp )
+	{
+		ref[len] = 0.0;
+		new_FinalGapCount( ref, clus, seq, eff, len, egappat );
+		if( len > 0 && memcmp( fgcp, ref, sizeof( double ) * (size_t)len ) )
+			SELFCHECK_FAIL( "final gap counts differ (len=%d clus=%d)", len, clus );
+	}
+	gapruns_checking = 0;
+	free( ref );
+}
+
+/* new_OpeningGapCount(): a gap opens where a run starts, unless it continues the gap that
+   sgappat[j] says precedes column 0. */
+static int gapruns_opening( double *ogcp, int clus, char **seq, double *eff, int len, char *sgappat )
+{
+	int j, r, n;
+	double feff;
+	int *st, *en;
+
+	if( MAFFT_SELFCHECK && gapruns_checking ) return( 0 );
+	st = gapruns_buf( len );
+	en = st + len + 2;
+	for( r=0; r<len; r++ ) ogcp[r] = 0.0;
+	for( j=0; j<clus; j++ )
+	{
+		feff = (double)eff[j];
+		n = gapruns( seq[j], len, st, en );
+		for( r=0; r<n; r++ )
+		{
+			if( st[r] == 0 && sgappat[j] == '-' ) continue;
+			ogcp[st[r]] += feff;
+		}
+	}
+	if( MAFFT_SELFCHECK ) gapruns_selfcheck( ogcp, NULL, clus, seq, eff, len, sgappat, NULL );
+	return( 1 );
+}
+
+/* new_FinalGapCount(): a gap closes at column t when seq[t] == '-' and seq[t+1] != '-'.  The
+   original reads seq[len] for t = len - 1, and so does this; the gap that reaches seq[len]
+   closes at column len if egappat[j] is not a gap. */
+static int gapruns_final( double *fgcp, int clus, char **seq, double *eff, int len, char *egappat )
+{
+	int j, r, n;
+	double feff;
+	int *st, *en;
+
+	if( MAFFT_SELFCHECK && gapruns_checking ) return( 0 );
+	st = gapruns_buf( len );
+	en = st + len + 2;
+	for( r=0; r<len; r++ ) fgcp[r] = 0.0;
+	for( j=0; j<clus; j++ )
+	{
+		feff = (double)eff[j];
+		n = gapruns( seq[j], len, st, en );
+		for( r=0; r<n; r++ )
+		{
+			if( en[r] < len || seq[j][len] != '-' ) fgcp[en[r]-1] += feff;
+		}
+		if( seq[j][len] == '-' && egappat[j] != '-' ) fgcp[len] += feff;
+	}
+	if( MAFFT_SELFCHECK ) gapruns_selfcheck( NULL, fgcp, clus, seq, eff, len, NULL, egappat );
+	return( 1 );
+}
+
+/* gapcountf(): freq[i] is the sum of eff[j] over the rows with a gap in column i. */
+static int gapruns_countf( double *freq, char **seq, int nseq, double *eff, int lgth )
+{
+	int i, j, r, n;
+	double fr;
+	int *st, *en;
+
+	if( MAFFT_SELFCHECK && gapruns_checking ) return( 0 );
+	st = gapruns_buf( lgth );
+	en = st + lgth + 2;
+	for( i=0; i<lgth; i++ ) freq[i] = 0.0;
+	for( j=0; j<nseq; j++ )
+	{
+		fr = eff[j];
+		n = gapruns( seq[j], lgth, st, en );
+		for( r=0; r<n; r++ ) for( i=st[r]; i<en[r]; i++ ) freq[i] += fr;
+	}
+	if( MAFFT_SELFCHECK )
+	{
+		double *ref = malloc( sizeof( double ) * (size_t)( lgth + 1 ) );
+		if( !ref ) ErrorExit( "Cannot allocate check buffer." );
+		gapruns_checking = 1;
+		gapcountf( ref, seq, nseq, eff, lgth );
+		gapruns_checking = 0;
+		if( lgth > 0 && memcmp( freq, ref, sizeof( double ) * (size_t)lgth ) )
+			SELFCHECK_FAIL( "gap frequencies differ (lgth=%d nseq=%d)", lgth, nseq );
+		free( ref );
+	}
+	return( 1 );
+}
+
 void new_OpeningGapCount( double *ogcp, int clus, char **seq, double *eff, int len, char *sgappat )
 #if 0
 {
@@ -12581,6 +12828,7 @@ void new_OpeningGapCount( double *ogcp, int clus, char **seq, double *eff, int l
 	double *fpt;
 	char *spt;
 	
+	if( gapruns_opening( ogcp, clus, seq, eff, len, sgappat ) ) return;
 	fpt = ogcp;
 	i = len;
 	while( i-- ) *fpt++ = 0.0;
@@ -12762,6 +13010,7 @@ void new_FinalGapCount( double *fgcp, int clus, char **seq, double *eff, int len
 	double *fpt;
 	char *spt;
 	
+	if( gapruns_final( fgcp, clus, seq, eff, len, egappat ) ) return;
 	fpt = fgcp;
 	i = len;
 	while( i-- ) *fpt++ = 0.0;
@@ -12791,6 +13040,34 @@ void new_FinalGapCount( double *fgcp, int clus, char **seq, double *eff, int len
 	}
 }
 #endif
+
+/* new_OpeningGapCount() and new_FinalGapCount() of the same rows with one pass over their gap
+   runs: the two loops of gapruns_opening() and gapruns_final(), merged. */
+void new_OpenFinalGapCount( double *ogcp, double *fgcp, int clus, char **seq, double *eff, int len,
+                            char *sgappat, char *egappat )
+{
+	int j, r, n;
+	double feff;
+	int *st = gapruns_buf( len ), *en = st + len + 2;
+
+	for( r=0; r<len; r++ )
+	{
+		ogcp[r] = 0.0;
+		fgcp[r] = 0.0;
+	}
+	for( j=0; j<clus; j++ )
+	{
+		feff = (double)eff[j];
+		n = gapruns( seq[j], len, st, en );
+		for( r=0; r<n; r++ )
+		{
+			if( !( st[r] == 0 && sgappat[j] == '-' ) ) ogcp[st[r]] += feff;
+			if( en[r] < len || seq[j][len] != '-' ) fgcp[en[r]-1] += feff;
+		}
+		if( seq[j][len] == '-' && egappat[j] != '-' ) fgcp[len] += feff;
+	}
+	if( MAFFT_SELFCHECK ) gapruns_selfcheck( ogcp, fgcp, clus, seq, eff, len, sgappat, egappat );
+}
 
 void st_OpeningGapAdd( double *ogcp, int clus, char **seq, double *eff, int len )
 {
@@ -13685,6 +13962,144 @@ double naiveHpairscore( int n1, int n2, char **seq1, char **seq2, double *eff1, 
 //	exit( 1 );
 }
 
+/*
+ * naivepairscorefast(), naivepairscore11_dynmtx() and naivepairscore11() without the two
+ * temporary strings.  The originals first copy both rows without the columns in which both have
+ * a gap, and then score the copies: a penalty where a run of gaps starts in one row, the matrix
+ * entry where both rows have a residue.  The functions below read the rows directly, skip the
+ * columns with two gaps, and remember across them in which row the current gap run is (gap: 1
+ * or 2, 0 for none), which is what removing those columns achieves: a run that such columns
+ * interrupt costs one penalty, and a run in one row followed at once by a run in the other costs
+ * two.  The same terms are added to vali in the same order, so the result has the same bits.
+ * Each is called by the function it stands for, in place of its body, except while a self-check
+ * runs that body (naivepairscore_checking).
+ */
+static TLS int naivepairscore_checking = 0;
+
+static void naivepairscore_selfcheck( double vali, double ref )
+{
+	if( memcmp( &vali, &ref, sizeof( double ) ) ) SELFCHECK_FAIL( "got=%.17g ref=%.17g", vali, ref );
+}
+
+/* skip1 and skip2 are read as commongappickpairfast() reads them, to step over the columns with
+   two gaps */
+static double naivepairscorefast_direct( char *seq1, char *seq2, int *skip1, int *skip2, int penal )
+{
+	char *s1 = seq1, *s2 = seq2;
+	int *sk1 = skip1, *sk2 = skip2;
+	double vali = 0.0;
+	int gap = 0, skipped1 = 0, skipped2 = 0;
+
+	for( ;; )
+	{
+		int skip = MIN( *sk1-skipped1, *sk2-skipped2 );
+		unsigned char c1, c2;
+		s1 += skip; s2 += skip;
+		skipped1 += skip; skipped2 += skip;
+		c1 = (unsigned char)*s1++;
+		if( !c1 ) break;
+		c2 = (unsigned char)*s2++;
+		if( c1 != '-' ) { skipped1 = 0; sk1++; }
+		else skipped1++;
+		if( c2 != '-' ) { skipped2 = 0; sk2++; }
+		else skipped2++;
+		if( c1 == '-' )
+		{
+			if( gap != 1 ) vali += (double)penal;
+			gap = 1;
+		}
+		else if( c2 == '-' )
+		{
+			if( gap != 2 ) vali += (double)penal;
+			gap = 2;
+		}
+		else
+		{
+			vali += (double)amino_dis[c1][c2];
+			gap = 0;
+		}
+	}
+	if( MAFFT_SELFCHECK )
+	{
+		naivepairscore_checking = 1;
+		naivepairscore_selfcheck( vali, naivepairscorefast( seq1, seq2, skip1, skip2, penal ) );
+		naivepairscore_checking = 0;
+	}
+	return( vali );
+}
+
+static double naivepairscore11_dynmtx_direct( double **mtx, char *seq1, char *seq2, int penal )
+{
+	char *s1 = seq1, *s2 = seq2;
+	double vali = 0.0;
+	int gap = 0;
+	unsigned char c1, c2;
+
+	while( ( c1 = (unsigned char)*s1++ ) )
+	{
+		c2 = (unsigned char)*s2++;
+		if( c1 == '-' )
+		{
+			if( c2 == '-' ) continue;
+			if( gap != 1 ) vali += (double)penal;
+			gap = 1;
+		}
+		else if( c2 == '-' )
+		{
+			if( gap != 2 ) vali += (double)penal;
+			gap = 2;
+		}
+		else
+		{
+			vali += mtx[amino_n[c1]][amino_n[c2]];
+			gap = 0;
+		}
+	}
+	if( MAFFT_SELFCHECK )
+	{
+		naivepairscore_checking = 1;
+		naivepairscore_selfcheck( vali, naivepairscore11_dynmtx( mtx, seq1, seq2, penal ) );
+		naivepairscore_checking = 0;
+	}
+	return( vali );
+}
+
+static double naivepairscore11_direct( char *seq1, char *seq2, int penal )
+{
+	char *s1 = seq1, *s2 = seq2;
+	double vali = 0.0;
+	int gap = 0;
+	unsigned char c1, c2;
+
+	while( ( c1 = (unsigned char)*s1++ ) )
+	{
+		c2 = (unsigned char)*s2++;
+		if( c1 == '-' )
+		{
+			if( c2 == '-' ) continue;
+			if( gap != 1 ) vali += (double)penal;
+			gap = 1;
+		}
+		else if( c2 == '-' )
+		{
+			if( gap != 2 ) vali += (double)penal;
+			gap = 2;
+		}
+		else
+		{
+			vali += (double)amino_dis[c1][c2];
+			gap = 0;
+		}
+	}
+	if( MAFFT_SELFCHECK )
+	{
+		naivepairscore_checking = 1;
+		naivepairscore_selfcheck( vali, naivepairscore11( seq1, seq2, penal ) );
+		naivepairscore_checking = 0;
+	}
+	return( vali );
+}
+
 double naivepairscorefast( char *seq1, char *seq2, int *skip1, int *skip2, int penal )
 {
 	double  vali;
@@ -13692,6 +14107,8 @@ double naivepairscorefast( char *seq1, char *seq2, int *skip1, int *skip2, int p
 	char *s1, *s2;
 	char *p1, *p2;
 
+	if( !( MAFFT_SELFCHECK && naivepairscore_checking ) )
+		return( naivepairscorefast_direct( seq1, seq2, skip1, skip2, penal ) );
 	s1 = calloc( len+1, sizeof( char ) );
 	s2 = calloc( len+1, sizeof( char ) );
 	{
@@ -13750,6 +14167,8 @@ double naivepairscore11_dynmtx( double **mtx, char *seq1, char *seq2, int penal 
 	int c1, c2;
 
 
+	if( !( MAFFT_SELFCHECK && naivepairscore_checking ) )
+		return( naivepairscore11_dynmtx_direct( mtx, seq1, seq2, penal ) );
 	s1 = calloc( len+1, sizeof( char ) );
 	s2 = calloc( len+1, sizeof( char ) );
 	{
@@ -13804,6 +14223,8 @@ double naivepairscore11( char *seq1, char *seq2, int penal )
 	int len = strlen( seq1 );
 	char *s1, *s2, *p1, *p2;
 
+	if( !( MAFFT_SELFCHECK && naivepairscore_checking ) )
+		return( naivepairscore11_direct( seq1, seq2, penal ) );
 	s1 = calloc( len+1, sizeof( char ) );
 	s2 = calloc( len+1, sizeof( char ) );
 	{
@@ -15138,6 +15559,7 @@ void gapcountf( double *freq, char **seq, int nseq, double *eff, int lgth )
 //	for( i=0; i<lgth; i++ ) freq[i] = 0.0;
 //	return;
 
+	if( gapruns_countf( freq, seq, nseq, eff, lgth ) ) return;
 	for( i=0; i<lgth; i++ )
 	{
 		fr = 0.0;
