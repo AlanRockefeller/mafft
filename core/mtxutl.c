@@ -98,6 +98,36 @@ void ReallocateCharMtx( char **mtx, int l1, int l2 )
 } 
 #endif
 
+/* AllocateCharMtx without clearing the rows (the array of row pointers is still cleared).  For
+   buffers that are used only as C strings and are always written before they are read, such as
+   the work alignments of Falign.  Freed with FreeCharMtx. */
+char **AllocateCharMtxNoZero( int l1, int l2 )
+{
+	int i;
+	char **cmtx;
+
+	cmtx = (char **)calloc( l1+1, sizeof( char * ) );
+	if( cmtx == NULL )
+	{
+		fprintf( stderr, "Cannot allocate %d x %d character matrix.\n", l1, l2 );
+		exit( 1 );
+	}
+	if( l2 )
+	{
+		for( i=0; i<l1; i++ )
+		{
+			cmtx[i] = (char *)malloc( l2 );
+			if( cmtx[i] == NULL )
+			{
+				fprintf( stderr, "Cannot allocate %d character vector.\n", l2 );
+				exit( 1 );
+			}
+		}
+	}
+	cmtx[l1] = NULL;
+	return( cmtx );
+}
+
 char **AllocateCharMtx( int l1, int l2 )
 {
 	int i;

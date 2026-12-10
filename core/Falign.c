@@ -884,18 +884,22 @@ double Falign( int **whichmtx, double ***scoringmatrices, double **n_dynamicmtx,
 #endif
 
 
-	result1 = AllocateCharMtx( clus1, alloclen );
-	result2 = AllocateCharMtx( clus2, alloclen );
-	tmpres1 = AllocateCharMtx( clus1, alloclen );
-	tmpres2 = AllocateCharMtx( clus2, alloclen );
+	/* result, tmpres and tmpseq are used only as strings that are written before they are read,
+	   so their rows are allocated without clearing (AllocateCharMtxNoZero in mtxutl.c).  These
+	   buffers are allocated on every call, and clearing them took a large part of the time of
+	   an FFT-NS-i run. */
+	result1 = AllocateCharMtxNoZero( clus1, alloclen );
+	result2 = AllocateCharMtxNoZero( clus2, alloclen );
+	tmpres1 = AllocateCharMtxNoZero( clus1, alloclen );
+	tmpres2 = AllocateCharMtxNoZero( clus2, alloclen );
 	sgap1 = AllocateCharVec( clus1 );
 	egap1 = AllocateCharVec( clus1 );
 	sgap2 = AllocateCharVec( clus2 );
 	egap2 = AllocateCharVec( clus2 );
 	tmpptr1 = calloc( clus1, sizeof( char * ) );
 	tmpptr2 = calloc( clus2, sizeof( char * ) );
-	tmpseq1 = AllocateCharMtx( clus1, nlen );
-	tmpseq2 = AllocateCharMtx( clus2, nlen );
+	tmpseq1 = AllocateCharMtxNoZero( clus1, nlen );
+	tmpseq2 = AllocateCharMtxNoZero( clus2, nlen );
 #if RND
 	rndseq1 = AllocateCharMtx( clus1, nlen );
 	rndseq2 = AllocateCharMtx( clus2, nlen );

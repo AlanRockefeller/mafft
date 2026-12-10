@@ -751,6 +751,9 @@ system( "less seqVec2 < /dev/tty > /dev/tty" );
 	for( j=0; j<clus2; j++ ) result2[j][0] = 0;
 	totalscore = 0.0;
 	*totalimpmatch = 0.0;
+	/* alignableReagion() has left the column profiles of seq1 and seq2 in mafft_ar_cache.  While
+	   'armed' is set, partA__align() takes the profiles of its block from there. */
+	mafft_ar_cache.armed = ( kobetsubunkatsu && alg == 'A' && !scoringmatrices && mafft_ar_cache.valid );
 	for( i=0; i<count-1; i++ )
 	{
 #if DEBUG
@@ -837,8 +840,10 @@ system( "less seqVec2 < /dev/tty > /dev/tty" );
 			fprintf( stderr, "totallen=%d +  nlen=%d > alloclen = %d\n", totallen, nlen, alloclen );
 			ErrorExit( "LENGTH OVER in Falign\n " );
 		}
-		for( j=0; j<clus1; j++ ) strcat( result1[j], tmpres1[j] );
-		for( j=0; j<clus2; j++ ) strcat( result2[j], tmpres2[j] );
+		/* strcat( result1[j], tmpres1[j] ) without searching for the end of result1[j] for every
+		   block: each result row has length totallen and each tmpres row has length nlen. */
+		for( j=0; j<clus1; j++ ) memcpy( result1[j] + totallen, tmpres1[j], (size_t)nlen + 1 );
+		for( j=0; j<clus2; j++ ) memcpy( result2[j] + totallen, tmpres2[j], (size_t)nlen + 1 );
 		totallen += nlen;
 #if 0
 		fprintf( stderr, "%4d\r", totallen );
@@ -854,6 +859,7 @@ system( "less seqVec2 < /dev/tty > /dev/tty" );
 		}
 #endif
 	}
+	mafft_ar_cache.armed = 0;
 #if KEIKA
 	fprintf( stderr, "DP ... done   \n" );
 #endif

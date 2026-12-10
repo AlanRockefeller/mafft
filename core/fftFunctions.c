@@ -168,6 +168,602 @@ void zurasu( int lag, int    clus1, int    clus2,
 }
 
 
+/*
+ * alignableReagion() needs, for every column, the profile of each group: the sum of eff[j] over
+ * the sequences j that have a given character there.  The original loop builds the two profiles
+ * of one column, uses them, and goes on to the next column, so every step reads another
+ * sequence.  The functions below build the profiles of all columns first, one sequence at a
+ * time, in ar_cprf: one row of len doubles for each bin among 0 .. 25 that occurs, for group 1
+ * and then for group 2.  Every cell still receives its eff[j] in ascending j, starting from
+ * +0.0, and ar_stra() adds the products of the original site score in the original order, so
+ * stra[] is the same in every bit.
+ */
+static TLS double *ar_cprf = NULL;
+static TLS size_t ar_ccap = 0;
+
+#if defined(MAFFT_AVX2)
+/*
+ * Bit k of the result is set when byte k of v is one of a, c, g, t, '-'.  The low four bits of
+ * these five characters differ, and vlut[x & 15] == x holds for them only.
+ */
+static inline unsigned int ar_dna5_mask( __m256i v )
+{
+	const __m256i vlut = _mm256_setr_epi8(
+		1, 'a', 1, 'c', 't', 1, 1, 'g', 1, 1, 1, 1, 1, '-', 1, 1,
+		1, 'a', 1, 'c', 't', 1, 1, 'g', 1, 1, 1, 1, 1, '-', 1, 1 );
+	__m256i expect = _mm256_shuffle_epi8( vlut, _mm256_and_si256( v, _mm256_set1_epi8( 0x0f ) ) );
+	return( (unsigned int)_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, expect ) ) );
+}
+#endif
+
+#if defined(MAFFT_AVX2_PATHS)
+/*
+ * The cell of row ci at column q of the current tile (see ar_accum_avx2): for the five rows of
+ * a, c, g, t and '-' a cell of t8, for another row the cell of cp itself, NULL for ci < 0.
+ */
+static inline double *ar_tile_cell( double t8[8][128], double *cp, int len, int i0, int q, int ci, const int b5[5] )
+{
+	if( ci == b5[0] ) return( &t8[1][q] );
+	if( ci == b5[1] ) return( &t8[3][q] );
+	if( ci == b5[2] ) return( &t8[7][q] );
+	if( ci == b5[3] ) return( &t8[4][q] );
+	if( ci == b5[4] ) return( &t8[5][q] );
+	if( ci >= 0 ) return( cp + (size_t)ci * len + i0 + q );
+	return( NULL );
+}
+
+/*
+ * The profile rows cp[] of one group of nucleotide sequences.  Called when eff[] is finite and
+ * not negative and a, c, g, t and '-' have five different rows b5[0 .. 4]; these five rows are
+ * written completely, the other rows must be zero on entry.  sdna5[j] != 0 says that sequence j
+ * consists of these five characters only (sdna5 may be NULL).
+ *
+ * The columns are processed in tiles of 128.  The five rows of a tile are accumulated in t8,
+ * which fits in the first-level cache, and are then copied to cp.  The row of t8 is the low three
+ * bits of the character (a=1, c=3, g=7, t=4, '-'=5), used only for bytes known to be one of the
+ * five; other characters go through cidx[] (ar_tile_cell).  Each tile is split into chunks of 32
+ * columns:
+ *
+ *   - A chunk in which all sequences are equal: the cell of the common character receives
+ *     tot_eff, which is 0.0 + eff[0] + eff[1] + ..., the very additions the cell would receive.
+ *   - A chunk with at most 12 columns in which the sequences differ: the other columns as above,
+ *     these columns one sequence after another, in ascending j.
+ *   - Any other chunk, and the columns after the last whole chunk: one sequence after another,
+ *     in ascending j; 32 gaps in a row are added with vector instructions.
+ *
+ * In every case a cell receives the eff[j] of its sequences in ascending j, so it has the value
+ * of the plain loop cp[cidx[seq[j][i]]][i] += eff[j] in every bit.  (For a single sequence the
+ * cell is set to eff[0], which is 0.0 + eff[0] because eff[0] is not -0.0.)
+ */
+static void ar_accum_avx2( double *cp, char **seq, double *eff, const unsigned char *sdna5, int clus, int len,
+                           const int *cidx, const int b5[5] )
+{
+	const __m256i vch4 = _mm256_set1_epi8( '-' );
+	static const int dmap[5] = { 1, 3, 7, 4, 5 }; /* the row of t8 for a, c, g, t, '-' */
+	double t8[8][128] __attribute__((aligned(32)));
+	double tot_eff = 0.0;
+	double *cell;
+	int i0, j, k, g, off, q;
+
+	for( j=0; j<clus; j++ ) tot_eff += eff[j];
+
+	if( clus == 1 )
+	{
+		const unsigned char *s0 = (const unsigned char *)seq[0];
+		double e0 = eff[0];
+		int j0_dna5 = ( sdna5 && sdna5[0] );
+		for( i0=0; i0<len; i0+=128 )
+		{
+			int w = len - i0;
+			if( w > 128 ) w = 128;
+			memset( t8, 0, sizeof( t8 ) );
+			if( j0_dna5 )
+			{
+				for( q=0; q<w; q++ ) t8[s0[i0+q] & 7][q] = e0;
+			}
+			else
+			{
+				for( q=0; q<w; q++ )
+				{
+					cell = ar_tile_cell( t8, cp, len, i0, q, cidx[s0[i0+q]], b5 );
+					if( cell ) *cell = e0;
+				}
+			}
+			for( k=0; k<5; k++ ) memcpy( cp + (size_t)b5[k] * len + i0, t8[dmap[k]], sizeof( double ) * (size_t)w );
+		}
+		return;
+	}
+
+	for( i0=0; i0<len; i0+=128 )
+	{
+		int w = len - i0;
+		int nvar[4] = { 32, 32, 32, 32 }; /* per chunk: the number of columns in which the sequences differ */
+		int any_dense = 0;
+		if( w > 128 ) w = 128;
+		memset( t8, 0, sizeof( t8 ) );
+
+		for( off=0; off+32<=w; off+=32 )
+		{
+			const unsigned char *s0 = (const unsigned char *)seq[0] + i0 + off;
+			__m256i ref = _mm256_loadu_si256( (const __m256i *)s0 );
+			__m256i eq = _mm256_set1_epi8( -1 );
+			unsigned int m = 0xFFFFFFFFu; /* bit q: all sequences read so far equal sequence 0 in column q */
+			int nv = 0;
+			for( j=1; j<clus; j++ )
+			{
+				__m256i v = _mm256_loadu_si256( (const __m256i *)( seq[j] + i0 + off ) );
+				eq = _mm256_and_si256( eq, _mm256_cmpeq_epi8( v, ref ) );
+				if( ( j & 3 ) == 0 || j == clus - 1 )
+				{
+					m = (unsigned int)_mm256_movemask_epi8( eq );
+					nv = 32 - __builtin_popcount( m );
+					if( nv > 12 ) break;
+				}
+			}
+			nvar[off >> 5] = nv;
+
+			if( nv == 0 )
+			{
+				if( ( sdna5 && sdna5[0] ) || ar_dna5_mask( ref ) == 0xFFFFFFFFu )
+				{
+					for( q=0; q<32; q++ ) t8[s0[q] & 7][off + q] = tot_eff;
+				}
+				else
+				{
+					for( q=0; q<32; q++ )
+					{
+						cell = ar_tile_cell( t8, cp, len, i0, off + q, cidx[s0[q]], b5 );
+						if( cell ) *cell = tot_eff;
+					}
+				}
+			}
+			else if( nv <= 12 )
+			{
+				int cols[12], nc = 0;
+				unsigned int vm = ~m;
+				/* the columns in which all sequences are equal */
+				if( ( sdna5 && sdna5[0] ) || ar_dna5_mask( ref ) == 0xFFFFFFFFu )
+				{
+					for( q=0; q<32; q++ ) if( ( m >> q ) & 1u ) t8[s0[q] & 7][off + q] = tot_eff;
+				}
+				else
+				{
+					for( q=0; q<32; q++ ) if( ( m >> q ) & 1u )
+					{
+						cell = ar_tile_cell( t8, cp, len, i0, off + q, cidx[s0[q]], b5 );
+						if( cell ) *cell = tot_eff;
+					}
+				}
+				/* the other columns */
+				for( ; vm; vm&=vm-1 ) cols[nc++] = off + __builtin_ctz( vm );
+				for( j=0; j<clus; j++ )
+				{
+					const unsigned char *s = (const unsigned char *)seq[j] + i0;
+					double e = eff[j];
+					if( sdna5 && sdna5[j] )
+					{
+						for( q=0; q<nc; q++ ) { int c = cols[q]; t8[s[c] & 7][c] += e; }
+					}
+					else
+					{
+						for( q=0; q<nc; q++ )
+						{
+							cell = ar_tile_cell( t8, cp, len, i0, cols[q], cidx[s[cols[q]]], b5 );
+							if( cell ) *cell += e;
+						}
+					}
+				}
+			}
+			else
+				any_dense = 1;
+		}
+
+		if( any_dense || ( w & 31 ) )
+		{
+			for( j=0; j<clus; j++ )
+			{
+				const unsigned char *s = (const unsigned char *)seq[j] + i0;
+				double e = eff[j];
+				__m256d ve = _mm256_set1_pd( e );
+				int j_dna5 = ( sdna5 && sdna5[j] );
+				for( off=0; off+32<=w; off+=32 )
+				{
+					__m256i v;
+					if( nvar[off >> 5] <= 12 ) continue;
+					v = _mm256_loadu_si256( (const __m256i *)( s + off ) );
+					if( (unsigned int)_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, vch4 ) ) == 0xFFFFFFFFu )
+					{
+						double *p = t8[5] + off;
+						for( g=0; g<32; g+=4 ) _mm256_store_pd( p + g, _mm256_add_pd( _mm256_load_pd( p + g ), ve ) );
+						continue;
+					}
+					if( j_dna5 || ar_dna5_mask( v ) == 0xFFFFFFFFu )
+					{
+						for( q=off; q<off+32; q+=4 )
+						{
+							t8[s[q+0] & 7][q+0] += e;
+							t8[s[q+1] & 7][q+1] += e;
+							t8[s[q+2] & 7][q+2] += e;
+							t8[s[q+3] & 7][q+3] += e;
+						}
+					}
+					else
+					{
+						for( q=off; q<off+32; q++ )
+						{
+							cell = ar_tile_cell( t8, cp, len, i0, q, cidx[s[q]], b5 );
+							if( cell ) *cell += e;
+						}
+					}
+				}
+				if( j_dna5 )
+				{
+					for( ; off<w; off++ ) t8[s[off] & 7][off] += e;
+				}
+				else
+				{
+					for( ; off<w; off++ )
+					{
+						cell = ar_tile_cell( t8, cp, len, i0, off, cidx[s[off]], b5 );
+						if( cell ) *cell += e;
+					}
+				}
+			}
+		}
+		for( k=0; k<5; k++ ) memcpy( cp + (size_t)b5[k] * len + i0, t8[dmap[k]], sizeof( double ) * (size_t)w );
+	}
+}
+
+/* MAFFT_SELFCHECK: the profile rows in ar_cprf against the plain loop over the sequences. */
+static void ar_accum_check( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2,
+                            int len, int nu, const int *cidx )
+{
+	size_t tot = (size_t)len * (size_t)nu * 2;
+	double *ref = calloc( tot + 1, sizeof( double ) );
+	int i, j;
+
+	if( !ref ) ErrorExit( "Cannot allocate memory." );
+	for( j=0; j<clus1+clus2; j++ )
+	{
+		unsigned char *s = (unsigned char *)( j < clus1 ? seq1[j] : seq2[j-clus1] );
+		double *rcp = ( j < clus1 ) ? ref : ref + (size_t)len * nu;
+		double e = ( j < clus1 ) ? eff1[j] : eff2[j-clus1];
+		for( i=0; i<len; i++ )
+		{
+			int ci = cidx[s[i]];
+			if( ci >= 0 ) rcp[(size_t)ci*len+i] += e;
+		}
+	}
+	if( memcmp( ar_cprf, ref, sizeof( double ) * tot ) )
+		SELFCHECK_FAIL( "profiles of %d + %d sequences, %d columns, %d rows", clus1, clus2, len, nu );
+	free( ref );
+}
+#endif
+
+/* 1 when every weight is finite and not negative (-0.0 counts as negative) */
+static int ar_eff_nonneg_finite( const double *eff, int clus )
+{
+	int j;
+	for( j=0; j<clus; j++ )
+		if( !isfinite( eff[j] ) || !( eff[j] >= 0.0 ) || signbit( eff[j] ) ) return( 0 );
+	return( 1 );
+}
+
+/*
+ * The site scores from the profile rows cp1 and cp2 (nu rows of len doubles each; row a holds bin
+ * ub[a], and ub[] is descending):
+ *
+ *   stra[i] = ( sum of n_disFFT[ub[a]][ub[b]] * cp1[a][i] * cp2[b][i] ) / totaleff
+ *
+ * over the rows a of cp1 and b of cp2 that are nonzero in column i, with a in the outer loop.
+ * The lists hat1 and hat2 of the original loop hold the nonzero bins in the same descending
+ * order, so the same products are added in the same order.  A product is formed as
+ * ( n * p1 ) * p2 and added with the rounding of MULADD, as the compiler does for the original
+ * statement.  The vector loop does this for four columns at once and keeps the old sum in a
+ * column where p1 or p2 is zero.
+ *
+ * A pair of bins with n_disFFT == 0 is left out when that cannot change a bit, that is without
+ * fused multiply-adds and with finite, non-negative weights (eff_nonneg_finite): its product is
+ * +0.0 then, and the sum, which starts at +0.0, is never -0.0.
+ */
+static void ar_stra( double *stra, const double *cp1, const double *cp2, int len, int nu, const int *ub,
+                     double totaleff, int eff_nonneg_finite )
+{
+	int ra[26], nrb[26], rb[26][26], nra = 0, a, b, p, q, i = 0;
+	double rw[26][26];
+	int skip_zero = ( !MAFFT_CONTRACT_FMA && eff_nonneg_finite );
+
+	for( a=0; a<nu; a++ )
+	{
+		int cnt = 0;
+		for( b=0; b<nu; b++ )
+		{
+			int w = n_disFFT[ub[a]][ub[b]];
+			if( skip_zero && w == 0 ) continue;
+			rb[nra][cnt] = b;
+			rw[nra][cnt] = (double)w;
+			cnt++;
+		}
+		if( cnt > 0 )
+		{
+			ra[nra] = a;
+			nrb[nra] = cnt;
+			nra++;
+		}
+	}
+
+#if defined(MAFFT_AVX2_PATHS)
+	{
+		const __m256d z = _mm256_setzero_pd(), vtot = _mm256_set1_pd( totaleff );
+		for( ; i+4<=len; i+=4 )
+		{
+			__m256d acc = z;
+			for( p=0; p<nra; p++ )
+			{
+				__m256d vp1 = _mm256_loadu_pd( cp1 + (size_t)ra[p]*len + i );
+				__m256d nz1 = _mm256_cmp_pd( vp1, z, _CMP_NEQ_UQ );
+				if( !_mm256_movemask_pd( nz1 ) ) continue;
+				for( q=0; q<nrb[p]; q++ )
+				{
+					__m256d vp2 = _mm256_loadu_pd( cp2 + (size_t)rb[p][q]*len + i );
+					__m256d nz = _mm256_and_pd( nz1, _mm256_cmp_pd( vp2, z, _CMP_NEQ_UQ ) );
+					__m256d term = _mm256_mul_pd( _mm256_set1_pd( rw[p][q] ), vp1 );
+					__m256d upd = VMULADD4( term, vp2, acc );
+					acc = _mm256_blendv_pd( acc, upd, nz );
+				}
+			}
+			_mm256_storeu_pd( stra + i, _mm256_div_pd( acc, vtot ) );
+		}
+	}
+#endif
+	for( ; i<len; i++ )
+	{
+		double acc = 0.0;
+		for( p=0; p<nra; p++ )
+		{
+			double p1 = cp1[(size_t)ra[p]*len + i];
+			if( !p1 ) continue;
+			for( q=0; q<nrb[p]; q++ )
+			{
+				double p2 = cp2[(size_t)rb[p][q]*len + i];
+				if( !p2 ) continue;
+				acc = MULADD( rw[p][q] * p1, p2, acc );
+			}
+		}
+		stra[i] = acc / totaleff;
+	}
+}
+
+/* MAFFT_SELFCHECK: stra[] against the site score written as in the original loop. */
+static void ar_stra_check( const double *stra, const double *cp1, const double *cp2, int len, int nu, const int *ub,
+                           double totaleff )
+{
+	double *ref = malloc( sizeof( double ) * (size_t)( len + 1 ) );
+	int i, a, b;
+
+	if( !ref ) ErrorExit( "Cannot allocate memory." );
+	for( i=0; i<len; i++ )
+	{
+		ref[i] = 0.0;
+		for( a=0; a<nu; a++ )
+		{
+			double p1 = cp1[(size_t)a*len+i];
+			if( !p1 ) continue;
+			for( b=0; b<nu; b++ )
+			{
+				double p2 = cp2[(size_t)b*len+i];
+				if( !p2 ) continue;
+				ref[i] += n_disFFT[ub[a]][ub[b]] * p1 * p2;
+			}
+		}
+		ref[i] /= totaleff;
+		if( memcmp( &stra[i], &ref[i], sizeof( double ) ) )
+			SELFCHECK_FAIL( "site score %d of %d: %.17g, expected %.17g", i, len, stra[i], ref[i] );
+	}
+	free( ref );
+}
+
+/*
+ * Fills stra[0 .. len-1] with the site scores of alignableReagion() and returns 1.  Returns 0,
+ * with stra[] untouched, when a character of the sequences has no bin in the alphabet or when
+ * memory is short; the caller then runs the original loop.
+ */
+static int ar_stra_by_rows( double *stra, int clus1, int clus2, char **seq1, char **seq2, double *eff1, double *eff2,
+                            int len, double totaleff )
+{
+	unsigned char seenc[0x100]; /* seenc[c] != 0: character c is counted as present */
+	int used[26], ub[26], bin[26], cidx[0x100], nu = 0, c, i, j, k;
+	unsigned char sdna5_loc[512], *sdna5 = NULL; /* sdna5[j] != 0: sequence j has only a, c, g, t and '-' */
+	int sdna5_heap = 0;
+	int accumulated = 0;
+	int eff_nonneg_finite;
+	double *cp1, *cp2;
+
+	/* Which characters occur.  Marking a character whose bin is valid as present although it
+	   does not occur only adds a row that stays zero, which ar_stra() skips. */
+	memset( seenc, 0, sizeof( seenc ) );
+#if defined(MAFFT_AVX2)
+	if( amino_n['-'] >= 0 && amino_n['-'] < nalphabets &&
+	    amino_n['a'] >= 0 && amino_n['a'] < nalphabets &&
+	    amino_n['c'] >= 0 && amino_n['c'] < nalphabets &&
+	    amino_n['g'] >= 0 && amino_n['g'] < nalphabets &&
+	    amino_n['t'] >= 0 && amino_n['t'] < nalphabets )
+	{
+		seenc['-'] = seenc['a'] = seenc['c'] = seenc['g'] = seenc['t'] = 1;
+		if( clus1 + clus2 <= (int)sizeof( sdna5_loc ) )
+			sdna5 = sdna5_loc;
+		else
+		{
+			sdna5 = malloc( (size_t)( clus1 + clus2 ) );
+			sdna5_heap = ( sdna5 != NULL );
+		}
+		for( j=0; j<clus1+clus2; j++ )
+		{
+			unsigned char *s = (unsigned char *)( j < clus1 ? seq1[j] : seq2[j-clus1] );
+			unsigned char d5 = 1;
+			for( i=0; i+32<=len; i+=32 )
+			{
+				unsigned int m = ~ar_dna5_mask( _mm256_loadu_si256( (const __m256i *)( s + i ) ) );
+				if( m )
+				{
+					d5 = 0;
+					for( ; m; m &= m - 1 ) seenc[s[i + __builtin_ctz( m )]] = 1;
+				}
+			}
+			for( ; i<len; i++ )
+			{
+				unsigned char ch = s[i];
+				seenc[ch] = 1;
+				if( ch != '-' && ch != 'a' && ch != 'c' && ch != 'g' && ch != 't' ) d5 = 0;
+			}
+			if( sdna5 ) sdna5[j] = d5;
+		}
+	}
+	else
+#endif
+#if defined(MAFFT_BM_BYTES)
+	{
+		static const unsigned char common[] = "-acgtACGT";
+		unsigned char cv[9];
+		int nc = 0, q;
+		for( q=0; common[q]; q++ )
+			if( amino_n[common[q]] >= 0 && amino_n[common[q]] < nalphabets ) { seenc[common[q]] = 1; cv[nc++] = common[q]; }
+		for( j=0; j<clus1+clus2; j++ )
+		{
+			unsigned char *s = (unsigned char *)( j < clus1 ? seq1[j] : seq2[j-clus1] );
+			for( i=0; i+MAFFT_BM_BYTES<=len; i+=MAFFT_BM_BYTES )
+			{
+				unsigned long long m = ~mafft_bm_eqany( s + i, cv, nc ) & MAFFT_BM_ALL;
+				for( ; m; m &= m - 1 ) seenc[s[i+MAFFT_BM_INDEX( m )]] = 1;
+			}
+			for( ; i<len; i++ ) seenc[s[i]] = 1;
+		}
+	}
+#else
+	for( j=0; j<clus1; j++ ) { unsigned char *s = (unsigned char *)seq1[j]; for( i=0; i<len; i++ ) seenc[s[i]] = 1; }
+	for( j=0; j<clus2; j++ ) { unsigned char *s = (unsigned char *)seq2[j]; for( i=0; i<len; i++ ) seenc[s[i]] = 1; }
+#endif
+
+	/* The rows: the bins among 0 .. 25 that occur, in descending order as in hat1 and hat2 of the
+	   original loop.  A bin from 26 on is not used by the site score.  cidx[c] is the row of
+	   character c, or -1. */
+	for( k=0; k<26; k++ ) used[k] = 0;
+	for( c=0; c<0x100; c++ ) if( seenc[c] )
+	{
+		int b = amino_n[c];
+		if( b < 0 || b >= nalphabets )
+		{
+			if( sdna5_heap ) free( sdna5 );
+			return( 0 );
+		}
+		if( b < 26 ) used[b] = 1;
+	}
+	for( k=25; k>=0; k-- ) if( used[k] ) { bin[k] = nu; ub[nu++] = k; } else bin[k] = -1;
+	for( c=0; c<0x100; c++ ) cidx[c] = ( seenc[c] && amino_n[c] < 26 ) ? bin[(int)amino_n[c]] : -1;
+
+	if( ar_ccap < (size_t)len * nu * 2 + 1 )
+	{
+		free( ar_cprf );
+		ar_ccap = (size_t)len * nu * 2 + 1;
+		ar_cprf = malloc( sizeof( double ) * ar_ccap );
+		if( ar_cprf == NULL )
+		{
+			ar_ccap = 0;
+			if( sdna5_heap ) free( sdna5 );
+			return( 0 );
+		}
+	}
+	cp1 = ar_cprf;
+	cp2 = ar_cprf + (size_t)len * nu;
+
+	eff_nonneg_finite = ( ar_eff_nonneg_finite( eff1, clus1 ) && ar_eff_nonneg_finite( eff2, clus2 ) &&
+	                      isfinite( totaleff ) );
+
+#if defined(MAFFT_AVX2_PATHS)
+	if( eff_nonneg_finite )
+	{
+		int b5[5], dna5_ok = 1, p, q;
+		b5[0] = cidx['a']; b5[1] = cidx['c']; b5[2] = cidx['g']; b5[3] = cidx['t']; b5[4] = cidx['-'];
+		for( k=0; k<5; k++ ) if( b5[k] < 0 ) dna5_ok = 0;
+		for( p=0; p<5; p++ ) for( q=p+1; q<5; q++ ) if( b5[p] == b5[q] ) dna5_ok = 0;
+		if( dna5_ok )
+		{
+			/* ar_accum_avx2() writes the five rows of b5[] completely; clear the others */
+			for( k=0; k<nu; k++ )
+			{
+				if( k == b5[0] || k == b5[1] || k == b5[2] || k == b5[3] || k == b5[4] ) continue;
+				memset( cp1 + (size_t)k * len, 0, sizeof( double ) * (size_t)len );
+				memset( cp2 + (size_t)k * len, 0, sizeof( double ) * (size_t)len );
+			}
+			ar_accum_avx2( cp1, seq1, eff1, sdna5, clus1, len, cidx, b5 );
+			ar_accum_avx2( cp2, seq2, eff2, sdna5 ? sdna5 + clus1 : NULL, clus2, len, cidx, b5 );
+			accumulated = 1;
+			if( MAFFT_SELFCHECK ) ar_accum_check( seq1, seq2, eff1, eff2, clus1, clus2, len, nu, cidx );
+		}
+	}
+#endif
+	if( sdna5_heap ) free( sdna5 );
+	if( !accumulated )
+	{
+		memset( ar_cprf, 0, sizeof( double ) * (size_t)len * nu * 2 );
+		for( j=0; j<clus1+clus2; j++ )
+		{
+			unsigned char *s = (unsigned char *)( j < clus1 ? seq1[j] : seq2[j-clus1] );
+			double *cp = ( j < clus1 ) ? cp1 : cp2, e = ( j < clus1 ) ? eff1[j] : eff2[j-clus1];
+			i = 0;
+#if defined(MAFFT_BM_BYTES)
+			for( ; i+MAFFT_BM_BYTES<=len; i+=MAFFT_BM_BYTES )
+			{
+				unsigned long long rest = MAFFT_BM_ALL;
+				if( mafft_bm_eq( s + i, '-' ) == MAFFT_BM_ALL )
+				{
+					if( cidx['-'] >= 0 ) mafft_bm_addmask( cp + (size_t)cidx['-'] * len + i, MAFFT_BM_ALL, e );
+					continue;
+				}
+#if defined(MAFFT_BM_PERCHAR)
+				while( rest )
+				{
+					unsigned char c = s[i+MAFFT_BM_INDEX( rest )];
+					unsigned long long m = mafft_bm_eq( s + i, c ) & rest;
+					rest &= ~m;
+					if( cidx[c] >= 0 ) mafft_bm_addmask( cp + (size_t)cidx[c] * len + i, m, e );
+				}
+#else
+				{
+					int q;
+					(void)rest;
+					for( q=i; q<i+MAFFT_BM_BYTES; q++ ) { int ci = cidx[s[q]]; if( ci >= 0 ) cp[(size_t)ci*len+q] += e; }
+				}
+#endif
+			}
+#endif
+			for( ; i<len; i++ ) { int ci = cidx[s[i]]; if( ci >= 0 ) cp[(size_t)ci*len+i] += e; }
+		}
+	}
+
+	/* Leave the rows for partA__align(), which copies its profiles from them when Falign_localhom()
+	   has armed mafft_ar_cache. */
+	if( nalphabets <= 26 )
+	{
+		mafft_ar_cache.valid = 1;
+		mafft_ar_cache.len = len;
+		mafft_ar_cache.nu = nu;
+		mafft_ar_cache.clus1 = clus1;
+		mafft_ar_cache.clus2 = clus2;
+		mafft_ar_cache.nalph = nalphabets;
+		mafft_ar_cache.generation = constants_generation;
+		for( k=0; k<nu; k++ ) mafft_ar_cache.ub[k] = ub[k];
+		mafft_ar_cache.cp1 = cp1;
+		mafft_ar_cache.cp2 = cp2;
+		mafft_ar_cache.eff1 = eff1;
+		mafft_ar_cache.eff2 = eff2;
+	}
+
+	ar_stra( stra, cp1, cp2, len, nu, ub, totaleff, eff_nonneg_finite );
+	if( MAFFT_SELFCHECK ) ar_stra_check( stra, cp1, cp2, len, nu, ub, totaleff );
+	return( 1 );
+}
+
 int alignableReagion( int    clus1, int    clus2, 
 					   char  **seq1, char  **seq2,
 					   double *eff1, double *eff2,
@@ -211,9 +807,12 @@ int alignableReagion( int    clus1, int    clus2,
 		if( prf2 ) FreeDoubleVec( prf2 ); prf2 = NULL;
 		if( hat1 ) FreeIntVec( hat1 ); hat1 = NULL;
 		if( hat2 ) FreeIntVec( hat2 ); hat2 = NULL;
+		free( ar_cprf ); ar_cprf = NULL; ar_ccap = 0;
+		memset( &mafft_ar_cache, 0, sizeof( mafft_ar_cache ) );
 		alloclen = 0;
 		return( 0 );
 	}
+	mafft_ar_cache.valid = 0; /* until ar_stra_by_rows() has filled the profile rows again */
 
 	if( prf1 == NULL )
 	{
@@ -242,6 +841,7 @@ int alignableReagion( int    clus1, int    clus2,
 
 	totaleff = 0.0;
 	for( i=0; i<clus1; i++ ) for( j=0; j<clus2; j++ ) totaleff += eff1[i] * eff2[j];
+	if( ar_stra_by_rows( stra, clus1, clus2, seq1, seq2, eff1, eff2, len, totaleff ) ) goto sitescoredone;
 	for( i=0; i<len; i++ )
 	{
 		/* make prfs */
@@ -287,6 +887,7 @@ int alignableReagion( int    clus1, int    clus2,
 		stra[i] /= totaleff;
 	}
 
+sitescoredone:
 	(seg+0)->skipForeward = 0;
 	(seg+1)->skipBackward = 0;
 	status = 0;
