@@ -8,6 +8,23 @@
 #else
 #endif
 
+#include "mafft_simd.h"
+
+/*
+ * Self-check build: make CFLAGS="-O3 -DMAFFT_SELFCHECK=1".
+ * The accelerated routines then also run the code they replace, and the program stops at the
+ * first result that differs in any bit (SPEEDUPS.md lists what is compared).  In a normal build
+ * MAFFT_SELFCHECK is 0 and the compiler removes the checks.
+ */
+#ifndef MAFFT_SELFCHECK
+#define MAFFT_SELFCHECK 0
+#endif
+#define SELFCHECK_FAIL( ... ) do { \
+	reporterr( "\nMAFFT_SELFCHECK failed in %s(): ", __func__ ); \
+	reporterr( __VA_ARGS__ ); \
+	reporterr( "\n" ); \
+	exit( 1 ); \
+} while( 0 )
 #include "mafft.h"
 #include <stdio.h>
 #include <stdlib.h>
